@@ -1,0 +1,4 @@
+captures/
+android/build/
+*.pyc
+__pycache__/
