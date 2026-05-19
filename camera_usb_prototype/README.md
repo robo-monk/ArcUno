@@ -114,6 +114,17 @@ uv run python receiver.py --no-save --decode-reduction 4
 Use `--decode-reduction 1` for full-size OpenCV detection if the tags are small,
 but expect much more display lag.
 
+Run the Arcuno graph reconstruction workflow:
+
+```bash
+uv run python receiver.py --no-save --arcuno --profile arcuno_profile.json
+```
+
+In Arcuno mode the OpenCV window guides calibration, node registration, edge
+registration, and the live debug graph. Use `c` to capture, `y` to confirm, `n`
+to advance or enter manual calibration ids during review, `b` to go back, `r`
+to redo the current phase, `s` to save, and `q`/`Esc` to quit.
+
 Watch app logs:
 
 ```bash

@@ -1,0 +1,205 @@
+from __future__ import annotations
+
+import math
+import tempfile
+import unittest
+from pathlib import Path
+
+from camera_usb_prototype.arcuno_graph import (
+    CalibrationRoles,
+    TagDetection,
+    calibrate_from_samples,
+    detection_from_corners,
+    derive_node_instance,
+    guess_calibration_roles,
+    match_endpoint,
+    pair_edge_tags,
+    resolve_graph,
+)
+from camera_usb_prototype.arcuno_profile import (
+    ArcunoProfile,
+    CalibrationProfile,
+    EdgeDefinition,
+    NodeDefinition,
+    load_profile,
+    save_profile,
+)
+
+
+def tag(tag_id: int, x: float, y: float, angle: float = 0.0, size: float = 10.0) -> TagDetection:
+    local = [(-size / 2, -size / 2), (size / 2, -size / 2), (size / 2, size / 2), (-size / 2, size / 2)]
+    cos_value = math.cos(angle)
+    sin_value = math.sin(angle)
+    corners = []
+    for px, py in local:
+        corners.append((x + px * cos_value - py * sin_value, y + px * sin_value + py * cos_value))
+    return detection_from_corners(tag_id, corners)
+
+
+def simple_calibration() -> CalibrationProfile:
+    return CalibrationProfile(
+        node_tag_local_offset=(0.0, 0.0),
+        slot_zero_angle_rad=0.0,
+        slot_count=10,
+        connection_radius=100.0,
+        radial_tolerance=10.0,
+        angular_tolerance_rad=math.radians(12.0),
+        full_edge_tag_distance=100.0,
+        edge_pairing_tolerance=15.0,
+        source_width=1000,
+        source_height=1000,
+    )
+
+
+class ArcunoGraphTests(unittest.TestCase):
+    def test_calibration_from_synthetic_fixture(self) -> None:
+        samples = []
+        for jitter in (0.0, 1.0, -1.0):
+            samples.append(
+                {
+                    1: tag(1, 0 + jitter, 0),
+                    2: tag(2, 100 + jitter, 0),
+                    3: tag(3, 150 + jitter, 20),
+                    4: tag(4, 200 + jitter, 0),
+                    5: tag(5, 300 + jitter, 0),
+                }
+            )
+
+        result = calibrate_from_samples(
+            samples,
+            CalibrationRoles(1, 2, 3, 4, 5),
+            source_width=1000,
+            source_height=1000,
+        )
+
+        self.assertEqual(result.roles.as_tuple(), (1, 2, 3, 4, 5))
+        self.assertAlmostEqual(result.node_center[0], 150.0)
+        self.assertAlmostEqual(result.node_center[1], 0.0)
+        self.assertAlmostEqual(result.calibration.node_tag_local_offset[0], 0.0)
+        self.assertAlmostEqual(result.calibration.node_tag_local_offset[1], -20.0)
+        self.assertAlmostEqual(result.calibration.connection_radius, 50.0)
+        self.assertAlmostEqual(result.calibration.full_edge_tag_distance, 100.0)
+        self.assertGreaterEqual(result.calibration.radial_tolerance, 16.0)
+
+    def test_guess_calibration_roles_by_collinear_order(self) -> None:
+        detections = {
+            8: tag(8, 0, 0),
+            9: tag(9, 100, 0),
+            10: tag(10, 150, 0),
+            11: tag(11, 200, 0),
+            12: tag(12, 300, 0),
+            30: tag(30, 20, 200),
+        }
+
+        self.assertEqual(guess_calibration_roles(detections).as_tuple(), (8, 9, 10, 11, 12))
+
+    def test_node_center_and_slots_follow_tag_pose(self) -> None:
+        calibration = CalibrationProfile(
+            node_tag_local_offset=(0.0, -20.0),
+            slot_zero_angle_rad=0.0,
+            slot_count=10,
+            connection_radius=50.0,
+            radial_tolerance=10.0,
+            angular_tolerance_rad=math.radians(12.0),
+            full_edge_tag_distance=100.0,
+            edge_pairing_tolerance=15.0,
+            source_width=1000,
+            source_height=1000,
+        )
+
+        node = derive_node_instance(
+            calibration,
+            NodeDefinition(tag_id=3, label="Person"),
+            tag(3, 500, 500, math.pi / 2),
+        )
+
+        self.assertAlmostEqual(node.center[0], 520.0, places=5)
+        self.assertAlmostEqual(node.center[1], 500.0, places=5)
+        self.assertAlmostEqual(node.slots[0][0], 520.0, places=5)
+        self.assertAlmostEqual(node.slots[0][1], 550.0, places=5)
+
+    def test_edge_pairing_clean_ambiguous_and_unmatched(self) -> None:
+        calibration = simple_calibration()
+        clean = pair_edge_tags(
+            {
+                1: tag(1, 0, 0),
+                2: tag(2, 100, 0),
+                3: tag(3, 300, 0),
+                4: tag(4, 400, 0),
+            },
+            calibration,
+            excluded_tag_ids=set(),
+        )
+        self.assertEqual([(pair.tag_id_a, pair.tag_id_b) for pair in clean.pairs], [(1, 2), (3, 4)])
+        self.assertFalse(clean.ambiguous)
+        self.assertEqual(clean.unmatched_tag_ids, ())
+
+        ambiguous = pair_edge_tags(
+            {
+                1: tag(1, 0, 0),
+                2: tag(2, 100, 0),
+                3: tag(3, 0, 100),
+            },
+            calibration,
+            excluded_tag_ids=set(),
+        )
+        self.assertTrue(ambiguous.ambiguous)
+        self.assertEqual(ambiguous.unmatched_tag_ids, (3,))
+
+    def test_endpoint_statuses(self) -> None:
+        calibration = simple_calibration()
+        node = derive_node_instance(calibration, NodeDefinition(1, "A"), tag(1, 0, 0))
+
+        self.assertEqual(match_endpoint((100, 0), [node], calibration).status, "connected")
+        self.assertEqual(match_endpoint((80, 0), [node], calibration).status, "too close")
+        self.assertEqual(match_endpoint((130, 0), [node], calibration).status, "too far")
+        off_angle = (100 * math.cos(math.radians(18)), 100 * math.sin(math.radians(18)))
+        self.assertEqual(match_endpoint(off_angle, [node], calibration).status, "wrong slot angle")
+
+        other = derive_node_instance(calibration, NodeDefinition(2, "B"), tag(2, 200, 0))
+        self.assertEqual(match_endpoint((100, 0), [node, other], calibration).status, "ambiguous")
+
+    def test_triple_direction(self) -> None:
+        calibration = simple_calibration()
+        detections = {
+            1: tag(1, 0, 0),
+            2: tag(2, 300, 0),
+            10: tag(10, 100, 0),
+            11: tag(11, 200, 0),
+        }
+        nodes = [NodeDefinition(1, "left"), NodeDefinition(2, "right")]
+
+        forward = resolve_graph(
+            calibration,
+            nodes,
+            [EdgeDefinition(10, 11, "likes", "a_to_b")],
+            detections,
+        )
+        self.assertEqual([triple.as_dict() for triple in forward.triples], [{"source": "left", "predicate": "likes", "target": "right"}])
+
+        reverse = resolve_graph(
+            calibration,
+            nodes,
+            [EdgeDefinition(10, 11, "likes", "b_to_a")],
+            detections,
+        )
+        self.assertEqual([triple.as_dict() for triple in reverse.triples], [{"source": "right", "predicate": "likes", "target": "left"}])
+
+    def test_profile_round_trip(self) -> None:
+        profile = ArcunoProfile(
+            calibration=simple_calibration(),
+            nodes=[NodeDefinition(1, "A")],
+            edges=[EdgeDefinition(10, 11, "relates", "a_to_b")],
+        )
+        with tempfile.TemporaryDirectory() as temp_dir:
+            path = Path(temp_dir) / "profile.json"
+            save_profile(path, profile)
+            loaded = load_profile(path)
+
+        self.assertEqual(loaded.calibration, profile.calibration)
+        self.assertEqual(loaded.nodes, profile.nodes)
+        self.assertEqual(loaded.edges, profile.edges)
+
+
+if __name__ == "__main__":
+    unittest.main()

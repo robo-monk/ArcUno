@@ -8,6 +8,8 @@ The Android app connects to 127.0.0.1:27183 on the device. With
 from __future__ import annotations
 
 import argparse
+import json
+import math
 import os
 import socket
 import struct
@@ -18,6 +20,43 @@ import time
 from collections import deque
 from dataclasses import dataclass
 from pathlib import Path
+
+try:
+    from arcuno_graph import (
+        CalibrationResult,
+        CalibrationRoles,
+        EdgePairCandidate,
+        TagDetection,
+        calibrate_from_samples,
+        detection_from_corners,
+        derive_node_instance,
+        pair_edge_tags,
+        resolve_graph,
+    )
+    from arcuno_profile import (
+        EdgeDefinition,
+        NodeDefinition,
+        load_profile,
+        save_profile,
+    )
+except ImportError:
+    from camera_usb_prototype.arcuno_graph import (
+        CalibrationResult,
+        CalibrationRoles,
+        EdgePairCandidate,
+        TagDetection,
+        calibrate_from_samples,
+        detection_from_corners,
+        derive_node_instance,
+        pair_edge_tags,
+        resolve_graph,
+    )
+    from camera_usb_prototype.arcuno_profile import (
+        EdgeDefinition,
+        NodeDefinition,
+        load_profile,
+        save_profile,
+    )
 
 
 HEADER = struct.Struct(">4sQQQIII")
@@ -48,6 +87,17 @@ def parse_args() -> argparse.Namespace:
         type=int,
         default=1400,
         help="Resize displayed frame to this width; use 0 for full size",
+    )
+    parser.add_argument(
+        "--arcuno",
+        action="store_true",
+        help="Enable the Arcuno calibration, definition, and graph debug workflow",
+    )
+    parser.add_argument(
+        "--profile",
+        type=Path,
+        default=Path("arcuno_profile.json"),
+        help="Arcuno JSON profile path",
     )
     return parser.parse_args()
 
@@ -144,14 +194,670 @@ class LatestFrameStore:
                 self._condition.wait(remaining)
 
 
+@dataclass(frozen=True)
+class ArcunoButton:
+    action: str
+    label: str
+    rect: tuple[int, int, int, int]
+
+
+class ArcunoController:
+    def __init__(self, profile_path: Path) -> None:
+        self.profile_path = profile_path
+        self.profile = load_profile(profile_path)
+        self.phase = self._initial_phase()
+        self.buttons: list[ArcunoButton] = []
+        self.pending_actions: deque[str] = deque()
+        self.last_live_frame = None
+        self.last_live_detections: dict[int, TagDetection] = {}
+        self.last_source_size: tuple[int, int] = (0, 0)
+        self.frozen_frame = None
+        self.frozen_detections: dict[int, TagDetection] = {}
+        self.frozen_source_size: tuple[int, int] = (0, 0)
+        self.calibration_samples: list[dict[int, TagDetection]] = []
+        self.calibration_started_at: float | None = None
+        self.calibration_review: CalibrationResult | None = None
+        self.edge_pair_preview: tuple[EdgePairCandidate, ...] = ()
+        self.last_triples_json = ""
+        print(f"Arcuno profile: {self.profile_path.resolve()}")
+
+    def _initial_phase(self) -> str:
+        if self.profile.calibration is None:
+            return "calibration"
+        if not self.profile.nodes:
+            return "nodes"
+        if not self.profile.edges:
+            return "edges"
+        return "debug"
+
+    def observe_live(
+        self,
+        frame,
+        detections: dict[int, TagDetection],
+        source_size: tuple[int, int],
+    ) -> None:
+        self.last_live_frame = frame.copy()
+        self.last_live_detections = dict(detections)
+        self.last_source_size = source_size
+
+        if self.phase != "calibration_collecting" or self.calibration_started_at is None:
+            return
+
+        if len(detections) >= 5:
+            self.calibration_samples.append(dict(detections))
+
+        elapsed = time.monotonic() - self.calibration_started_at
+        enough_samples = len(self.calibration_samples) >= 10
+        reached_frame_limit = len(self.calibration_samples) >= 60
+        reached_time_limit = elapsed >= 3.0 and enough_samples
+        if reached_frame_limit or reached_time_limit:
+            self._finish_calibration_capture(source_size)
+
+    def render_context(
+        self,
+        live_frame,
+        live_detections: dict[int, TagDetection],
+        live_source_size: tuple[int, int],
+    ):
+        if self.frozen_frame is not None:
+            return self.frozen_frame.copy(), dict(self.frozen_detections), self.frozen_source_size
+        return live_frame, live_detections, live_source_size
+
+    def handle_key(self, key: int) -> None:
+        if key in (255, -1):
+            return
+        mapping = {
+            ord("c"): "capture",
+            ord("y"): "confirm",
+            ord("n"): "next",
+            ord("b"): "back",
+            ord("r"): "redo",
+            ord("s"): "save",
+        }
+        action = mapping.get(key)
+        if action is not None:
+            self.handle_action(action)
+
+    def handle_mouse(self, event: int, x: int, y: int, flags: int, param) -> None:
+        cv2 = param
+        if event != cv2.EVENT_LBUTTONDOWN:
+            return
+        for button in self.buttons:
+            x1, y1, x2, y2 = button.rect
+            if x1 <= x <= x2 and y1 <= y <= y2:
+                self.pending_actions.append(button.action)
+                return
+
+    def handle_pending_actions(self) -> None:
+        while self.pending_actions:
+            self.handle_action(self.pending_actions.popleft())
+
+    def handle_action(self, action: str) -> None:
+        if action == "capture":
+            if self.phase == "calibration":
+                self._start_calibration_capture()
+            elif self.phase == "nodes":
+                self._capture_nodes()
+            elif self.phase == "edges":
+                self._capture_edges()
+            return
+
+        if action == "confirm":
+            if self.phase == "calibration_review" and self.calibration_review is not None:
+                self._accept_calibration()
+            return
+
+        if action == "next":
+            if self.phase == "calibration_review":
+                self._prompt_manual_calibration_roles()
+            elif self.phase == "calibration" and self.profile.calibration is not None:
+                self._clear_freeze()
+                self.phase = "nodes"
+            elif self.phase == "nodes" and self.profile.calibration is not None:
+                self._clear_freeze()
+                self.phase = "edges"
+            elif self.phase == "edges" and self.profile.calibration is not None:
+                self._clear_freeze()
+                self.phase = "debug"
+            return
+
+        if action == "back":
+            self._clear_freeze()
+            if self.phase == "debug":
+                self.phase = "edges"
+            elif self.phase == "edges":
+                self.phase = "nodes"
+            elif self.phase == "nodes":
+                self.phase = "calibration"
+            elif self.phase == "calibration_review":
+                self.phase = "calibration"
+            return
+
+        if action == "redo":
+            self._redo_phase()
+            return
+
+        if action == "save":
+            self._save_profile()
+
+    def draw(
+        self,
+        cv2,
+        np,
+        frame,
+        detections: dict[int, TagDetection],
+        source_size: tuple[int, int],
+        sequence: int,
+        fps: float,
+        mbps: float,
+    ) -> list[str]:
+        self._draw_detected_tags(cv2, np, frame, detections, source_size)
+        self._draw_phase_geometry(cv2, frame, detections, source_size)
+        ids = sorted(detections)
+        hud_lines = [
+            f"phase: {self._phase_title()}",
+            self._instruction_line(),
+            f"frame {sequence:08d}  {source_size[0]}x{source_size[1]}",
+            "tags: "
+            + str(len(ids))
+            + (f"  ids: {', '.join(str(value) for value in ids)}" if ids else ""),
+            f"{fps:.2f} fps  {mbps:.1f} MB/s",
+        ]
+        warning = self._source_size_warning(source_size)
+        if warning is not None:
+            hud_lines.insert(2, warning)
+        return hud_lines
+
+    def draw_controls(self, cv2, display) -> None:
+        actions = self._button_actions()
+        self.buttons = []
+        if not actions:
+            return
+
+        height, width = display.shape[:2]
+        x = 16
+        y = max(16, height - 50)
+        button_height = 34
+        gap = 8
+        for action, label in actions:
+            text_size, _baseline = cv2.getTextSize(label, cv2.FONT_HERSHEY_SIMPLEX, 0.55, 1)
+            button_width = max(86, text_size[0] + 24)
+            if x + button_width + 16 > width:
+                break
+            rect = (x, y, x + button_width, y + button_height)
+            self.buttons.append(ArcunoButton(action=action, label=label, rect=rect))
+            cv2.rectangle(display, (rect[0], rect[1]), (rect[2], rect[3]), (34, 34, 34), -1)
+            cv2.rectangle(display, (rect[0], rect[1]), (rect[2], rect[3]), (220, 220, 220), 1)
+            cv2.putText(
+                display,
+                label,
+                (rect[0] + 12, rect[1] + 23),
+                cv2.FONT_HERSHEY_SIMPLEX,
+                0.55,
+                (255, 255, 255),
+                1,
+                cv2.LINE_AA,
+            )
+            x += button_width + gap
+
+    def _button_actions(self) -> list[tuple[str, str]]:
+        if self.phase == "calibration":
+            return [("capture", "Capture c"), ("redo", "Redo r"), ("save", "Save s")]
+        if self.phase == "calibration_collecting":
+            return [("redo", "Cancel r")]
+        if self.phase == "calibration_review":
+            return [("confirm", "Confirm y"), ("next", "Manual n"), ("redo", "Redo r"), ("save", "Save s")]
+        if self.phase == "nodes":
+            return [("capture", "Capture c"), ("next", "Next n"), ("back", "Back b"), ("redo", "Redo r"), ("save", "Save s")]
+        if self.phase == "edges":
+            return [("capture", "Capture c"), ("next", "Debug n"), ("back", "Back b"), ("redo", "Redo r"), ("save", "Save s")]
+        if self.phase == "debug":
+            return [("back", "Back b"), ("save", "Save s")]
+        return []
+
+    def _start_calibration_capture(self) -> None:
+        self._clear_freeze()
+        self.calibration_samples = []
+        self.calibration_review = None
+        self.calibration_started_at = time.monotonic()
+        self.phase = "calibration_collecting"
+        print("Calibration capture started: hold the five-tag fixture still.")
+
+    def _finish_calibration_capture(self, source_size: tuple[int, int]) -> None:
+        self.calibration_started_at = None
+        if len(self.calibration_samples) < 10:
+            print("Calibration failed: fewer than 10 valid five-tag samples were captured.")
+            self.phase = "calibration"
+            return
+        try:
+            self.calibration_review = calibrate_from_samples(
+                self.calibration_samples,
+                roles=None,
+                source_width=source_size[0],
+                source_height=source_size[1],
+            )
+        except Exception as exc:
+            print(f"Calibration guess failed: {exc}")
+            self.phase = "calibration"
+            return
+        self._freeze_current()
+        roles = self.calibration_review.roles.as_tuple()
+        print(f"Calibration guess A B C D E: {roles}. Press y to accept, n to enter ids manually.")
+        self.phase = "calibration_review"
+
+    def _prompt_manual_calibration_roles(self) -> None:
+        if not self.calibration_samples:
+            print("No calibration samples are available. Capture calibration again.")
+            self.phase = "calibration"
+            return
+        while True:
+            raw = input("Enter calibration tag ids as A B C D E: ").strip()
+            parts = raw.replace(",", " ").split()
+            if len(parts) != 5:
+                print("Expected exactly five ids.")
+                continue
+            try:
+                ids = [int(part) for part in parts]
+            except ValueError:
+                print("Ids must be integers.")
+                continue
+            try:
+                self.calibration_review = calibrate_from_samples(
+                    self.calibration_samples,
+                    roles=CalibrationRoles(*ids),
+                    source_width=self.last_source_size[0],
+                    source_height=self.last_source_size[1],
+                )
+            except Exception as exc:
+                print(f"Manual calibration failed: {exc}")
+                continue
+            self._freeze_current()
+            print("Manual calibration roles loaded. Press y to confirm.")
+            self.phase = "calibration_review"
+            return
+
+    def _accept_calibration(self) -> None:
+        if self.calibration_review is None:
+            return
+        self.profile.calibration = self.calibration_review.calibration
+        self.profile.nodes = []
+        self.profile.edges = []
+        self._save_profile()
+        self._clear_freeze()
+        self.phase = "nodes"
+        print("Calibration accepted. Register node tags next.")
+
+    def _capture_nodes(self) -> None:
+        if self.profile.calibration is None:
+            print("Calibrate before registering nodes.")
+            self.phase = "calibration"
+            return
+        self._freeze_current()
+        existing = self.profile.node_tag_ids()
+        candidates = sorted(tag_id for tag_id in self.frozen_detections if tag_id not in existing)
+        if not candidates:
+            print("No unregistered node tags found in the captured frame.")
+            return
+        print(f"Node candidates: {candidates}")
+        for tag_id in candidates:
+            label = self._prompt_non_empty(f"Label for node tag {tag_id}: ")
+            self.profile.replace_node(NodeDefinition(tag_id=tag_id, label=label))
+        self._save_profile()
+        print("Node registration updated. Press n for edge registration or c to capture more nodes.")
+
+    def _capture_edges(self) -> None:
+        if self.profile.calibration is None:
+            print("Calibrate before registering edges.")
+            self.phase = "calibration"
+            return
+        self._freeze_current()
+        result = pair_edge_tags(
+            self.frozen_detections,
+            self.profile.calibration,
+            self.profile.node_tag_ids(),
+        )
+        self.edge_pair_preview = result.pairs
+        pairs = list(result.pairs)
+        if result.ambiguous or result.unmatched_tag_ids or not pairs:
+            print(f"Suggested edge pairs: {[(pair.tag_id_a, pair.tag_id_b) for pair in pairs]}")
+            if result.unmatched_tag_ids:
+                print(f"Unmatched edge tags: {list(result.unmatched_tag_ids)}")
+            pairs = self._prompt_manual_edge_pairs(pairs)
+        if not pairs:
+            print("No edge pairs registered from this capture.")
+            return
+        for pair in pairs:
+            label = self._prompt_non_empty(f"Label for edge {pair.tag_id_a}-{pair.tag_id_b}: ")
+            direction = self._prompt_edge_direction(pair)
+            self.profile.replace_edge(
+                EdgeDefinition(
+                    tag_id_a=pair.tag_id_a,
+                    tag_id_b=pair.tag_id_b,
+                    label=label,
+                    direction=direction,
+                )
+            )
+        self._save_profile()
+        print("Edge registration updated. Press n for debug view or c to capture more edges.")
+
+    def _prompt_manual_edge_pairs(self, default_pairs: list[EdgePairCandidate]) -> list[EdgePairCandidate]:
+        default_text = ",".join(f"{pair.tag_id_a}-{pair.tag_id_b}" for pair in default_pairs)
+        prompt = "Enter edge pairs as A-B,C-D"
+        if default_text:
+            prompt += f" or blank for suggestions ({default_text})"
+        prompt += ": "
+        while True:
+            raw = input(prompt).strip()
+            if not raw and default_pairs:
+                return default_pairs
+            if not raw:
+                return []
+            pairs: list[EdgePairCandidate] = []
+            try:
+                for chunk in raw.replace(" ", "").split(","):
+                    tag_a_text, tag_b_text = chunk.split("-", 1)
+                    tag_a = int(tag_a_text)
+                    tag_b = int(tag_b_text)
+                    if tag_a not in self.frozen_detections or tag_b not in self.frozen_detections:
+                        raise ValueError(f"{tag_a}-{tag_b} is not visible in the captured frame")
+                    distance = math.dist(
+                        self.frozen_detections[tag_a].center,
+                        self.frozen_detections[tag_b].center,
+                    )
+                    pairs.append(
+                        EdgePairCandidate(
+                            tag_id_a=tag_a,
+                            tag_id_b=tag_b,
+                            distance=distance,
+                            error=abs(distance - self.profile.calibration.full_edge_tag_distance),
+                        )
+                    )
+            except ValueError as exc:
+                print(f"Invalid edge pair list: {exc}")
+                continue
+            return pairs
+
+    def _prompt_edge_direction(self, pair: EdgePairCandidate) -> str:
+        while True:
+            raw = input(
+                f"Direction for {pair.tag_id_a}-{pair.tag_id_b}: "
+                f"[a] {pair.tag_id_a}->{pair.tag_id_b}, [b] {pair.tag_id_b}->{pair.tag_id_a}: "
+            ).strip().lower()
+            if raw in ("a", "a_to_b", "->"):
+                return "a_to_b"
+            if raw in ("b", "b_to_a", "<-"):
+                return "b_to_a"
+            print("Enter 'a' or 'b'.")
+
+    def _prompt_non_empty(self, prompt: str) -> str:
+        while True:
+            value = input(prompt).strip()
+            if value:
+                return value
+            print("Label cannot be empty.")
+
+    def _redo_phase(self) -> None:
+        self._clear_freeze()
+        self.calibration_samples = []
+        self.calibration_started_at = None
+        self.calibration_review = None
+        self.edge_pair_preview = ()
+        if self.phase in ("calibration", "calibration_collecting", "calibration_review"):
+            self.profile.calibration = None
+            self.profile.nodes = []
+            self.profile.edges = []
+            self.phase = "calibration"
+        elif self.phase == "nodes":
+            self.profile.nodes = []
+        elif self.phase == "edges":
+            self.profile.edges = []
+        elif self.phase == "debug":
+            self.phase = "edges"
+        self._save_profile()
+        print(f"Redo current phase: {self._phase_title()}")
+
+    def _freeze_current(self) -> None:
+        if self.last_live_frame is None:
+            return
+        self.frozen_frame = self.last_live_frame.copy()
+        self.frozen_detections = dict(self.last_live_detections)
+        self.frozen_source_size = self.last_source_size
+
+    def _clear_freeze(self) -> None:
+        self.frozen_frame = None
+        self.frozen_detections = {}
+        self.frozen_source_size = (0, 0)
+        self.edge_pair_preview = ()
+
+    def _save_profile(self) -> None:
+        save_profile(self.profile_path, self.profile)
+        print(f"Saved Arcuno profile to {self.profile_path.resolve()}")
+
+    def _draw_detected_tags(
+        self,
+        cv2,
+        np,
+        frame,
+        detections: dict[int, TagDetection],
+        source_size: tuple[int, int],
+    ) -> None:
+        for detection in detections.values():
+            points = np.array(
+                [self._frame_point(frame, source_size, point) for point in detection.corners],
+                dtype=np.int32,
+            )
+            cv2.polylines(frame, [points], True, (0, 255, 255), 2, cv2.LINE_AA)
+            center = self._frame_point(frame, source_size, detection.center)
+            cv2.circle(frame, center, 4, (0, 0, 255), -1, cv2.LINE_AA)
+            self._draw_text(cv2, frame, f"ID {detection.tag_id}", (center[0] + 14, center[1] - 12), (0, 255, 255))
+
+    def _draw_phase_geometry(
+        self,
+        cv2,
+        frame,
+        detections: dict[int, TagDetection],
+        source_size: tuple[int, int],
+    ) -> None:
+        if self.phase == "calibration_review" and self.calibration_review is not None:
+            self._draw_calibration_review(cv2, frame, detections, source_size)
+            return
+        if self.profile.calibration is None:
+            return
+        if self._source_size_warning(source_size) is not None:
+            return
+
+        graph = resolve_graph(
+            self.profile.calibration,
+            self.profile.nodes,
+            self.profile.edges,
+            detections,
+        )
+        node_by_id = {node.tag_id: node for node in graph.nodes}
+        for node in graph.nodes:
+            self._draw_node(cv2, frame, source_size, node)
+
+        for tag_id in graph.unknown_tag_ids:
+            detection = detections.get(tag_id)
+            if detection is None:
+                continue
+            position = self._frame_point(frame, source_size, detection.center)
+            self._draw_text(cv2, frame, "unknown tag", (position[0] + 10, position[1] + 32), (80, 80, 255))
+
+        if self.phase == "edges":
+            self._draw_edge_pair_preview(cv2, frame, source_size, detections)
+
+        for edge_state in graph.edges:
+            self._draw_edge_state(cv2, frame, source_size, edge_state, node_by_id)
+
+        if self.phase == "debug":
+            triples_json = json.dumps([triple.as_dict() for triple in graph.triples], sort_keys=True)
+            if triples_json != self.last_triples_json:
+                print(f"TRIPLES {triples_json}")
+                self.last_triples_json = triples_json
+
+    def _draw_calibration_review(
+        self,
+        cv2,
+        frame,
+        detections: dict[int, TagDetection],
+        source_size: tuple[int, int],
+    ) -> None:
+        result = self.calibration_review
+        if result is None:
+            return
+        role_items = list(result.role_centers.items())
+        for role, point in role_items:
+            position = self._frame_point(frame, source_size, point)
+            cv2.circle(frame, position, 8, (255, 0, 255), -1, cv2.LINE_AA)
+            self._draw_text(cv2, frame, f"{role} {getattr(result.roles, 'tag_' + role.lower())}", (position[0] + 12, position[1] + 8), (255, 0, 255))
+        for left, right in (("A", "B"), ("B", "C"), ("C", "D"), ("D", "E")):
+            cv2.line(
+                frame,
+                self._frame_point(frame, source_size, result.role_centers[left]),
+                self._frame_point(frame, source_size, result.role_centers[right]),
+                (255, 0, 255),
+                2,
+                cv2.LINE_AA,
+            )
+        center = self._frame_point(frame, source_size, result.node_center)
+        cv2.circle(frame, center, 7, (0, 255, 0), -1, cv2.LINE_AA)
+        radius = self._frame_length(frame, source_size, result.calibration.connection_radius)
+        tolerance = self._frame_length(frame, source_size, result.calibration.radial_tolerance)
+        cv2.circle(frame, center, max(1, radius), (0, 180, 0), 2, cv2.LINE_AA)
+        cv2.circle(frame, center, max(1, radius - tolerance), (0, 100, 0), 1, cv2.LINE_AA)
+        cv2.circle(frame, center, radius + tolerance, (0, 100, 0), 1, cv2.LINE_AA)
+        central_detection = detections.get(result.roles.tag_c)
+        if central_detection is not None:
+            node = derive_node_instance(
+                result.calibration,
+                NodeDefinition(tag_id=result.roles.tag_c, label="CAL"),
+                central_detection,
+            )
+            self._draw_node(cv2, frame, source_size, node)
+
+    def _draw_node(self, cv2, frame, source_size: tuple[int, int], node) -> None:
+        center = self._frame_point(frame, source_size, node.center)
+        cv2.circle(frame, center, 8, (0, 255, 0), -1, cv2.LINE_AA)
+        self._draw_text(cv2, frame, node.label, (center[0] + 12, center[1] - 12), (0, 255, 0))
+        for index, slot in enumerate(node.slots):
+            position = self._frame_point(frame, source_size, slot)
+            cv2.circle(frame, position, 5, (0, 180, 255), 1, cv2.LINE_AA)
+            if index == 0:
+                cv2.circle(frame, position, 7, (0, 255, 255), 2, cv2.LINE_AA)
+
+    def _draw_edge_pair_preview(
+        self,
+        cv2,
+        frame,
+        source_size: tuple[int, int],
+        detections: dict[int, TagDetection],
+    ) -> None:
+        for pair in self.edge_pair_preview:
+            detection_a = detections.get(pair.tag_id_a)
+            detection_b = detections.get(pair.tag_id_b)
+            if detection_a is None or detection_b is None:
+                continue
+            point_a = self._frame_point(frame, source_size, detection_a.center)
+            point_b = self._frame_point(frame, source_size, detection_b.center)
+            cv2.line(frame, point_a, point_b, (255, 255, 0), 2, cv2.LINE_AA)
+            midpoint = ((point_a[0] + point_b[0]) // 2, (point_a[1] + point_b[1]) // 2)
+            self._draw_text(cv2, frame, f"suggest {pair.tag_id_a}-{pair.tag_id_b}", midpoint, (255, 255, 0))
+
+    def _draw_edge_state(self, cv2, frame, source_size: tuple[int, int], edge_state, node_by_id) -> None:
+        if edge_state.anchor_a is None or edge_state.anchor_b is None:
+            anchor = edge_state.anchor_a or edge_state.anchor_b
+            if anchor is not None:
+                position = self._frame_point(frame, source_size, anchor)
+                self._draw_text(cv2, frame, f"{edge_state.edge.label}: partial edge", (position[0] + 10, position[1] + 10), (0, 160, 255))
+            return
+
+        point_a = self._frame_point(frame, source_size, edge_state.anchor_a)
+        point_b = self._frame_point(frame, source_size, edge_state.anchor_b)
+        color = (0, 255, 0) if edge_state.status == "connected" else (0, 160, 255)
+        if edge_state.edge.direction == "a_to_b":
+            cv2.arrowedLine(frame, point_a, point_b, color, 3, cv2.LINE_AA, tipLength=0.08)
+        else:
+            cv2.arrowedLine(frame, point_b, point_a, color, 3, cv2.LINE_AA, tipLength=0.08)
+        cv2.circle(frame, point_a, 6, color, 2, cv2.LINE_AA)
+        cv2.circle(frame, point_b, 6, color, 2, cv2.LINE_AA)
+        midpoint = ((point_a[0] + point_b[0]) // 2, (point_a[1] + point_b[1]) // 2)
+        self._draw_text(cv2, frame, f"{edge_state.edge.label} {edge_state.status}", midpoint, color)
+        for match in (edge_state.match_a, edge_state.match_b):
+            if match is None or match.node_tag_id is None:
+                continue
+            anchor = self._frame_point(frame, source_size, match.anchor)
+            node = node_by_id.get(match.node_tag_id)
+            if node is not None and match.slot_index is not None:
+                slot = self._frame_point(frame, source_size, node.slots[match.slot_index])
+                cv2.line(frame, anchor, slot, color, 2, cv2.LINE_AA)
+            self._draw_text(cv2, frame, match.status, (anchor[0] + 8, anchor[1] + 20), color)
+
+    def _draw_text(self, cv2, frame, text: str, origin: tuple[int, int], color: tuple[int, int, int]) -> None:
+        cv2.putText(frame, text, origin, cv2.FONT_HERSHEY_SIMPLEX, 0.62, (0, 0, 0), 4, cv2.LINE_AA)
+        cv2.putText(frame, text, origin, cv2.FONT_HERSHEY_SIMPLEX, 0.62, color, 2, cv2.LINE_AA)
+
+    def _frame_point(self, frame, source_size: tuple[int, int], point: tuple[float, float]) -> tuple[int, int]:
+        source_width, source_height = source_size
+        if source_width <= 0 or source_height <= 0:
+            return (int(round(point[0])), int(round(point[1])))
+        scale_x = frame.shape[1] / float(source_width)
+        scale_y = frame.shape[0] / float(source_height)
+        return (int(round(point[0] * scale_x)), int(round(point[1] * scale_y)))
+
+    def _frame_length(self, frame, source_size: tuple[int, int], value: float) -> int:
+        source_width, source_height = source_size
+        if source_width <= 0 or source_height <= 0:
+            return int(round(value))
+        scale = ((frame.shape[1] / float(source_width)) + (frame.shape[0] / float(source_height))) / 2.0
+        return int(round(value * scale))
+
+    def _phase_title(self) -> str:
+        return {
+            "calibration": "0 calibration",
+            "calibration_collecting": "0 calibration capture",
+            "calibration_review": "0 calibration review",
+            "nodes": "1 register nodes",
+            "edges": "1 register edges",
+            "debug": "2 debug graph",
+        }.get(self.phase, self.phase)
+
+    def _instruction_line(self) -> str:
+        if self.phase == "calibration":
+            return "place A-B-C-D-E fixture, press c"
+        if self.phase == "calibration_collecting":
+            elapsed = 0.0 if self.calibration_started_at is None else time.monotonic() - self.calibration_started_at
+            return f"hold still: {len(self.calibration_samples)}/60 valid samples, {elapsed:.1f}s"
+        if self.phase == "calibration_review":
+            return "press y to accept guess, n to enter A B C D E ids"
+        if self.phase == "nodes":
+            return "place nodes, press c; label in terminal; n for edges"
+        if self.phase == "edges":
+            return "place fully extended edges, press c; label/direction in terminal; n for debug"
+        if self.phase == "debug":
+            return "live topology; confident connections emit triples"
+        return ""
+
+    def _source_size_warning(self, source_size: tuple[int, int]) -> str | None:
+        calibration = self.profile.calibration
+        if calibration is None:
+            return None
+        if (calibration.source_width, calibration.source_height) != source_size:
+            return (
+                "profile frame size mismatch: "
+                f"{calibration.source_width}x{calibration.source_height} != {source_size[0]}x{source_size[1]}"
+            )
+        return None
+
+
 class TagViewer:
-    def __init__(self, window_width: int, decode_reduction: int) -> None:
+    def __init__(self, window_width: int, decode_reduction: int, arcuno: bool, profile_path: Path) -> None:
         import cv2
         import numpy as np
 
         self.cv2 = cv2
         self.np = np
         self.window_width = window_width
+        self.decode_reduction = decode_reduction
         self.decode_flag = {
             1: cv2.IMREAD_COLOR,
             2: cv2.IMREAD_REDUCED_COLOR_2,
@@ -161,7 +867,10 @@ class TagViewer:
         dictionary = cv2.aruco.getPredefinedDictionary(cv2.aruco.DICT_4X4_100)
         parameters = cv2.aruco.DetectorParameters()
         self.detector = cv2.aruco.ArucoDetector(dictionary, parameters)
+        self.arcuno = ArcunoController(profile_path) if arcuno else None
         cv2.namedWindow(WINDOW_NAME, cv2.WINDOW_NORMAL)
+        if self.arcuno is not None:
+            cv2.setMouseCallback(WINDOW_NAME, self.arcuno.handle_mouse, cv2)
 
     def annotate_and_show(
         self,
@@ -183,53 +892,108 @@ class TagViewer:
         gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
         corners, ids, _rejected = self.detector.detectMarkers(gray)
         detected_ids: list[int] = []
+        source_size = (width, height)
 
         if ids is not None and len(ids) > 0:
             detected_ids = [int(value) for value in ids.flatten()]
-            cv2.aruco.drawDetectedMarkers(frame, corners, ids)
-            for marker_corners, marker_id in zip(corners, detected_ids):
-                points = marker_corners.reshape((4, 2))
-                center_x = int(points[:, 0].mean())
-                center_y = int(points[:, 1].mean())
-                label = f"ID {marker_id}"
-                font_scale = max(0.65, min(1.45, frame.shape[1] / 1600.0))
-                thickness = max(2, int(round(font_scale * 2.0)))
-                cv2.putText(
-                    frame,
-                    label,
-                    (center_x + 18, center_y - 18),
-                    cv2.FONT_HERSHEY_SIMPLEX,
-                    font_scale,
-                    (0, 0, 0),
-                    thickness + 4,
-                    cv2.LINE_AA,
-                )
-                cv2.putText(
-                    frame,
-                    label,
-                    (center_x + 18, center_y - 18),
-                    cv2.FONT_HERSHEY_SIMPLEX,
-                    font_scale,
-                    (0, 255, 255),
-                    thickness,
-                    cv2.LINE_AA,
-                )
 
-        hud_lines = [
-            f"frame {sequence:08d}  {width}x{height}",
-            f"tags: {len(detected_ids)}"
-            + (f"  ids: {', '.join(str(value) for value in detected_ids)}" if detected_ids else ""),
-            f"{fps:.2f} fps  {mbps:.1f} MB/s",
-        ]
-        self._draw_hud(frame, hud_lines)
+        if self.arcuno is None:
+            if ids is not None and len(ids) > 0:
+                cv2.aruco.drawDetectedMarkers(frame, corners, ids)
+                for marker_corners, marker_id in zip(corners, detected_ids):
+                    points = marker_corners.reshape((4, 2))
+                    center_x = int(points[:, 0].mean())
+                    center_y = int(points[:, 1].mean())
+                    label = f"ID {marker_id}"
+                    font_scale = max(0.65, min(1.45, frame.shape[1] / 1600.0))
+                    thickness = max(2, int(round(font_scale * 2.0)))
+                    cv2.putText(
+                        frame,
+                        label,
+                        (center_x + 18, center_y - 18),
+                        cv2.FONT_HERSHEY_SIMPLEX,
+                        font_scale,
+                        (0, 0, 0),
+                        thickness + 4,
+                        cv2.LINE_AA,
+                    )
+                    cv2.putText(
+                        frame,
+                        label,
+                        (center_x + 18, center_y - 18),
+                        cv2.FONT_HERSHEY_SIMPLEX,
+                        font_scale,
+                        (0, 255, 255),
+                        thickness,
+                        cv2.LINE_AA,
+                    )
 
-        display = self._resize_for_window(frame)
+            hud_lines = [
+                f"frame {sequence:08d}  {width}x{height}",
+                f"tags: {len(detected_ids)}"
+                + (f"  ids: {', '.join(str(value) for value in detected_ids)}" if detected_ids else ""),
+                f"{fps:.2f} fps  {mbps:.1f} MB/s",
+            ]
+            self._draw_hud(frame, hud_lines)
+
+            display = self._resize_for_window(frame)
+            cv2.imshow(WINDOW_NAME, display)
+            key = cv2.waitKey(1) & 0xFF
+            if key == ord("q") or key == 27:
+                raise KeyboardInterrupt
+
+            return detected_ids
+
+        detections = self._build_source_detections(corners, detected_ids, frame, source_size)
+        self.arcuno.observe_live(frame, detections, source_size)
+        render_frame, render_detections, render_source_size = self.arcuno.render_context(
+            frame,
+            detections,
+            source_size,
+        )
+        hud_lines = self.arcuno.draw(
+            cv2,
+            np,
+            render_frame,
+            render_detections,
+            render_source_size,
+            sequence,
+            fps,
+            mbps,
+        )
+        self._draw_hud(render_frame, hud_lines)
+
+        display = self._resize_for_window(render_frame)
+        self.arcuno.draw_controls(cv2, display)
         cv2.imshow(WINDOW_NAME, display)
         key = cv2.waitKey(1) & 0xFF
         if key == ord("q") or key == 27:
             raise KeyboardInterrupt
+        self.arcuno.handle_key(key)
+        self.arcuno.handle_pending_actions()
 
         return detected_ids
+
+    def _build_source_detections(
+        self,
+        corners,
+        detected_ids: list[int],
+        frame,
+        source_size: tuple[int, int],
+    ) -> dict[int, TagDetection]:
+        if not detected_ids:
+            return {}
+        scale_x = source_size[0] / float(frame.shape[1])
+        scale_y = source_size[1] / float(frame.shape[0])
+        detections: dict[int, TagDetection] = {}
+        for marker_corners, marker_id in zip(corners, detected_ids):
+            points = marker_corners.reshape((4, 2))
+            source_corners = [
+                (float(point[0]) * scale_x, float(point[1]) * scale_y)
+                for point in points
+            ]
+            detections[marker_id] = detection_from_corners(marker_id, source_corners)
+        return detections
 
     def pump_events(self) -> None:
         key = self.cv2.waitKey(1) & 0xFF
@@ -358,7 +1122,7 @@ def handle_sequential_connection(conn: socket.socket, output_dir: Path, args: ar
 def handle_live_connection(conn: socket.socket, output_dir: Path, args: argparse.Namespace) -> int:
     store = LatestFrameStore()
     stop_event = threading.Event()
-    viewer = TagViewer(args.window_width, args.decode_reduction)
+    viewer = TagViewer(args.window_width, args.decode_reduction, args.arcuno, args.profile)
 
     def reader_loop() -> None:
         count = 0
@@ -444,6 +1208,9 @@ def handle_connection(conn: socket.socket, output_dir: Path, args: argparse.Name
 def main() -> int:
     args = parse_args()
     output_dir = Path(args.dir)
+
+    if args.arcuno and args.no_window:
+        raise SystemExit("--arcuno requires the OpenCV window; remove --no-window")
 
     if not args.no_window:
         try:
