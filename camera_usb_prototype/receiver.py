@@ -29,6 +29,7 @@ try:
         TagDetection,
         calibrate_from_samples,
         detection_from_corners,
+        derive_calibration_node_instance,
         derive_node_instance,
         pair_edge_tags,
         resolve_graph,
@@ -47,6 +48,7 @@ except ImportError:
         TagDetection,
         calibrate_from_samples,
         detection_from_corners,
+        derive_calibration_node_instance,
         derive_node_instance,
         pair_edge_tags,
         resolve_graph,
@@ -219,6 +221,7 @@ class ArcunoController:
         self.calibration_review: CalibrationResult | None = None
         self.edge_pair_preview: tuple[EdgePairCandidate, ...] = ()
         self.last_triples_json = ""
+        self.current_debug_triples = ()
         print(f"Arcuno profile: {self.profile_path.resolve()}")
 
     def _initial_phase(self) -> str:
@@ -273,6 +276,7 @@ class ArcunoController:
             ord("b"): "back",
             ord("r"): "redo",
             ord("s"): "save",
+            ord("e"): "export",
         }
         action = mapping.get(key)
         if action is not None:
@@ -339,6 +343,12 @@ class ArcunoController:
 
         if action == "save":
             self._save_profile()
+            return
+
+        if action == "export":
+            if self.phase == "debug":
+                self._export_semantic_triples()
+            return
 
     def draw(
         self,
@@ -351,6 +361,9 @@ class ArcunoController:
         fps: float,
         mbps: float,
     ) -> list[str]:
+        if self.phase == "debug":
+            gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
+            cv2.cvtColor(gray, cv2.COLOR_GRAY2BGR, dst=frame)
         self._draw_detected_tags(cv2, np, frame, detections, source_size)
         self._draw_phase_geometry(cv2, frame, detections, source_size)
         ids = sorted(detections)
@@ -412,7 +425,7 @@ class ArcunoController:
         if self.phase == "edges":
             return [("capture", "Capture c"), ("next", "Debug n"), ("back", "Back b"), ("redo", "Redo r"), ("save", "Save s")]
         if self.phase == "debug":
-            return [("back", "Back b"), ("save", "Save s")]
+            return [("export", "Export e"), ("back", "Back b"), ("save", "Save s")]
         return []
 
     def _start_calibration_capture(self) -> None:
@@ -596,6 +609,15 @@ class ArcunoController:
                 return value
             print("Label cannot be empty.")
 
+    def _export_semantic_triples(self) -> None:
+        triples = [triple.as_dict() for triple in self.current_debug_triples]
+        print()
+        print("SEMANTIC_TRIPLES_BEGIN")
+        print(json.dumps(triples, indent=2, sort_keys=True))
+        print("SEMANTIC_TRIPLES_END")
+        input("Press Enter after copying the semantic triples to acknowledge export.")
+        print("Semantic triples export acknowledged.")
+
     def _redo_phase(self) -> None:
         self._clear_freeze()
         self.calibration_samples = []
@@ -613,6 +635,7 @@ class ArcunoController:
             self.profile.edges = []
         elif self.phase == "debug":
             self.phase = "edges"
+            self.current_debug_triples = ()
         self._save_profile()
         print(f"Redo current phase: {self._phase_title()}")
 
@@ -642,14 +665,17 @@ class ArcunoController:
         source_size: tuple[int, int],
     ) -> None:
         for detection in detections.values():
-            points = np.array(
-                [self._frame_point(frame, source_size, point) for point in detection.corners],
-                dtype=np.int32,
-            )
-            cv2.polylines(frame, [points], True, (0, 255, 255), 2, cv2.LINE_AA)
             center = self._frame_point(frame, source_size, detection.center)
-            cv2.circle(frame, center, 4, (0, 0, 255), -1, cv2.LINE_AA)
-            self._draw_text(cv2, frame, f"ID {detection.tag_id}", (center[0] + 14, center[1] - 12), (0, 255, 255))
+            if self.phase != "debug":
+                points = np.array(
+                    [self._frame_point(frame, source_size, point) for point in detection.corners],
+                    dtype=np.int32,
+                )
+                cv2.polylines(frame, [points], True, (0, 255, 255), 2, cv2.LINE_AA)
+                cv2.circle(frame, center, 4, (0, 0, 255), -1, cv2.LINE_AA)
+                self._draw_text(cv2, frame, f"ID {detection.tag_id}", (center[0] + 14, center[1] - 12), (0, 255, 255))
+            else:
+                cv2.circle(frame, center, 5, (255, 255, 0), -1, cv2.LINE_AA)
 
     def _draw_phase_geometry(
         self,
@@ -658,6 +684,9 @@ class ArcunoController:
         detections: dict[int, TagDetection],
         source_size: tuple[int, int],
     ) -> None:
+        if self.phase in ("calibration", "calibration_collecting"):
+            self._draw_calibration_setup_guide(cv2, frame)
+            return
         if self.phase == "calibration_review" and self.calibration_review is not None:
             self._draw_calibration_review(cv2, frame, detections, source_size)
             return
@@ -676,6 +705,19 @@ class ArcunoController:
         for node in graph.nodes:
             self._draw_node(cv2, frame, source_size, node)
 
+        if self.phase == "nodes":
+            self._draw_node_registration_guide(cv2, frame)
+            registered_node_tags = self.profile.node_tag_ids()
+            for tag_id, detection in sorted(detections.items()):
+                if tag_id in registered_node_tags:
+                    continue
+                candidate = derive_node_instance(
+                    self.profile.calibration,
+                    NodeDefinition(tag_id=tag_id, label=f"id {tag_id}"),
+                    detection,
+                )
+                self._draw_node(cv2, frame, source_size, candidate)
+
         for tag_id in graph.unknown_tag_ids:
             detection = detections.get(tag_id)
             if detection is None:
@@ -690,6 +732,7 @@ class ArcunoController:
             self._draw_edge_state(cv2, frame, source_size, edge_state, node_by_id)
 
         if self.phase == "debug":
+            self.current_debug_triples = graph.triples
             triples_json = json.dumps([triple.as_dict() for triple in graph.triples], sort_keys=True)
             if triples_json != self.last_triples_json:
                 print(f"TRIPLES {triples_json}")
@@ -728,17 +771,138 @@ class ArcunoController:
         cv2.circle(frame, center, radius + tolerance, (0, 100, 0), 1, cv2.LINE_AA)
         central_detection = detections.get(result.roles.tag_c)
         if central_detection is not None:
-            node = derive_node_instance(
+            node = derive_calibration_node_instance(
                 result.calibration,
                 NodeDefinition(tag_id=result.roles.tag_c, label="CAL"),
                 central_detection,
             )
             self._draw_node(cv2, frame, source_size, node)
+            tag_center = self._frame_point(frame, source_size, central_detection.center)
+            node_center = self._frame_point(frame, source_size, node.center)
+            slot_zero = self._frame_point(frame, source_size, node.slots[0])
+            cv2.arrowedLine(frame, tag_center, node_center, (255, 255, 0), 3, cv2.LINE_AA, tipLength=0.15)
+            cv2.arrowedLine(frame, node_center, slot_zero, (0, 255, 255), 3, cv2.LINE_AA, tipLength=0.12)
+            self._draw_text(cv2, frame, "tag -> center", (tag_center[0] + 12, tag_center[1] + 34), (255, 255, 0))
+            self._draw_text(cv2, frame, "slot 0", (slot_zero[0] + 12, slot_zero[1] + 8), (0, 255, 255))
+            self._draw_calibration_axes(cv2, frame, source_size, result, central_detection)
+
+    def _draw_calibration_setup_guide(self, cv2, frame) -> None:
+        height, width = frame.shape[:2]
+        panel_width = min(620, max(420, width // 3))
+        panel_height = 230
+        margin = 22
+        x1 = max(margin, width - panel_width - margin)
+        y1 = max(margin, height - panel_height - margin)
+        x2 = x1 + panel_width
+        y2 = y1 + panel_height
+
+        overlay = frame.copy()
+        cv2.rectangle(overlay, (x1, y1), (x2, y2), (0, 0, 0), -1)
+        cv2.addWeighted(overlay, 0.62, frame, 0.38, 0, frame)
+        cv2.rectangle(frame, (x1, y1), (x2, y2), (220, 220, 220), 1)
+
+        self._draw_text(cv2, frame, "Calibration layout", (x1 + 18, y1 + 34), (255, 255, 255), scale=0.72)
+        self._draw_text(cv2, frame, "C tag must sit on the LEFT side of the node", (x1 + 18, y1 + 62), (200, 200, 200), scale=0.55, thickness=1)
+
+        center_y = y1 + 136
+        usable_width = panel_width - 96
+        start_x = x1 + 48
+        step = usable_width / 4.0
+        points = [(int(round(start_x + step * index)), center_y) for index in range(5)]
+
+        cv2.line(frame, points[0], points[-1], (255, 0, 255), 2, cv2.LINE_AA)
+        for index, (label, point) in enumerate(zip(("A", "B", "C", "D", "E"), points)):
+            if label == "C":
+                radius = 44
+                cv2.circle(frame, point, radius, (0, 255, 0), 2, cv2.LINE_AA)
+                tag_center = (point[0], point[1] - 18)
+                cv2.rectangle(frame, (tag_center[0] - 15, tag_center[1] - 15), (tag_center[0] + 15, tag_center[1] + 15), (255, 255, 255), 2)
+                cv2.arrowedLine(frame, (tag_center[0] + 54, tag_center[1]), (tag_center[0] - 54, tag_center[1]), (255, 255, 0), 2, cv2.LINE_AA, tipLength=0.24)
+                self._draw_text(cv2, frame, "tag on left side", (tag_center[0] - 62, tag_center[1] - 28), (255, 255, 0), scale=0.48, thickness=1)
+            else:
+                cv2.rectangle(frame, (point[0] - 16, point[1] - 16), (point[0] + 16, point[1] + 16), (255, 255, 255), 2)
+            color = (0, 255, 0) if label == "C" else (255, 0, 255)
+            self._draw_text(cv2, frame, label, (point[0] - 8, point[1] + 56), color, scale=0.66)
+            if index == 1:
+                self._draw_text(cv2, frame, "slot 0", (point[0] - 24, point[1] - 34), (0, 255, 255), scale=0.48, thickness=1)
+
+        self._draw_text(cv2, frame, "Register nodes with their tags on the left side", (x1 + 18, y2 - 24), (0, 255, 255), scale=0.54, thickness=1)
+
+    def _draw_node_registration_guide(self, cv2, frame) -> None:
+        height, width = frame.shape[:2]
+        panel_width = min(560, max(390, width // 3))
+        panel_height = 178
+        margin = 22
+        x1 = max(margin, width - panel_width - margin)
+        y1 = margin + 150
+        x2 = x1 + panel_width
+        y2 = y1 + panel_height
+
+        overlay = frame.copy()
+        cv2.rectangle(overlay, (x1, y1), (x2, y2), (0, 0, 0), -1)
+        cv2.addWeighted(overlay, 0.58, frame, 0.42, 0, frame)
+        cv2.rectangle(frame, (x1, y1), (x2, y2), (220, 220, 220), 1)
+
+        self._draw_text(cv2, frame, "Register nodes", (x1 + 18, y1 + 32), (255, 255, 255), scale=0.72)
+        self._draw_text(cv2, frame, "Place every node with its tag on the LEFT side", (x1 + 18, y1 + 60), (0, 255, 255), scale=0.55, thickness=1)
+        self._draw_text(cv2, frame, "Live pose uses the measured tag rotation", (x1 + 18, y1 + 84), (200, 200, 200), scale=0.5, thickness=1)
+
+        center = (x1 + 92, y1 + 124)
+        cv2.circle(frame, center, 38, (0, 255, 0), 2, cv2.LINE_AA)
+        tag_center = (center[0], center[1] + 2)
+        cv2.rectangle(frame, (tag_center[0] - 15, tag_center[1] - 15), (tag_center[0] + 15, tag_center[1] + 15), (255, 255, 255), 2)
+        cv2.arrowedLine(frame, (tag_center[0] + 48, tag_center[1]), (tag_center[0] - 48, tag_center[1]), (255, 255, 0), 2, cv2.LINE_AA, tipLength=0.28)
+        self._draw_text(cv2, frame, "left side", (tag_center[0] - 86, tag_center[1] + 6), (255, 255, 0), scale=0.5, thickness=1)
+        self._draw_text(cv2, frame, "Capture after alignment", (x1 + 152, y1 + 132), (255, 255, 255), scale=0.56, thickness=1)
+
+    def _draw_calibration_axes(
+        self,
+        cv2,
+        frame,
+        source_size: tuple[int, int],
+        result: CalibrationResult,
+        central_detection: TagDetection,
+    ) -> None:
+        center = self._frame_point(frame, source_size, result.node_center)
+        axis_len = self._frame_length(frame, source_size, result.calibration.connection_radius * 0.88)
+        left_axis = (math.cos(result.left_axis_angle_rad), math.sin(result.left_axis_angle_rad))
+
+        self._draw_direction_arrow(cv2, frame, center, left_axis, axis_len, (255, 0, 255), "node left / slot 0")
+        self._draw_text(cv2, frame, "C tag relation captured from this pose", (center[0] + 18, center[1] + 62), (0, 255, 255), scale=0.7, thickness=2)
+
+    def _draw_direction_arrow(
+        self,
+        cv2,
+        frame,
+        center: tuple[int, int],
+        axis: tuple[float, float],
+        axis_len: int,
+        color: tuple[int, int, int],
+        label: str,
+    ) -> None:
+        end = (int(round(center[0] + axis[0] * axis_len)), int(round(center[1] + axis[1] * axis_len)))
+        cv2.arrowedLine(frame, center, end, color, 3, cv2.LINE_AA, tipLength=0.16)
+        cv2.circle(frame, center, 5, color, -1, cv2.LINE_AA)
+        cv2.circle(frame, end, 5, color, -1, cv2.LINE_AA)
+        self._draw_text(cv2, frame, label, (end[0] + 10, end[1] + 6), color, scale=0.55, thickness=2)
 
     def _draw_node(self, cv2, frame, source_size: tuple[int, int], node) -> None:
         center = self._frame_point(frame, source_size, node.center)
+        if self.phase in ("debug", "nodes"):
+            radius = self._frame_length(frame, source_size, self.profile.calibration.connection_radius)
+            cv2.circle(frame, center, max(1, radius), (0, 255, 0), 2, cv2.LINE_AA)
         cv2.circle(frame, center, 8, (0, 255, 0), -1, cv2.LINE_AA)
-        self._draw_text(cv2, frame, node.label, (center[0] + 12, center[1] - 12), (0, 255, 0))
+        label_scale = 1.15 if self.phase == "debug" else 0.62
+        label_thickness = 3 if self.phase == "debug" else 2
+        self._draw_text(
+            cv2,
+            frame,
+            node.label,
+            (center[0] + 14, center[1] - 14),
+            (0, 255, 0),
+            scale=label_scale,
+            thickness=label_thickness,
+        )
         for index, slot in enumerate(node.slots):
             position = self._frame_point(frame, source_size, slot)
             cv2.circle(frame, position, 5, (0, 180, 255), 1, cv2.LINE_AA)
@@ -773,28 +937,203 @@ class ArcunoController:
 
         point_a = self._frame_point(frame, source_size, edge_state.anchor_a)
         point_b = self._frame_point(frame, source_size, edge_state.anchor_b)
-        color = (0, 255, 0) if edge_state.status == "connected" else (0, 160, 255)
+        color = (0, 255, 255) if edge_state.status == "connected" else (0, 90, 255)
         if edge_state.edge.direction == "a_to_b":
-            cv2.arrowedLine(frame, point_a, point_b, color, 3, cv2.LINE_AA, tipLength=0.08)
+            source_node = self._connected_node_for_match(edge_state.match_a, node_by_id)
+            target_node = self._connected_node_for_match(edge_state.match_b, node_by_id)
+            label_position = self._draw_curved_arrow(
+                cv2,
+                frame,
+                point_a,
+                point_b,
+                color,
+                4,
+                self._node_center_point(frame, source_size, source_node),
+                self._node_center_point(frame, source_size, target_node),
+            )
         else:
-            cv2.arrowedLine(frame, point_b, point_a, color, 3, cv2.LINE_AA, tipLength=0.08)
-        cv2.circle(frame, point_a, 6, color, 2, cv2.LINE_AA)
-        cv2.circle(frame, point_b, 6, color, 2, cv2.LINE_AA)
-        midpoint = ((point_a[0] + point_b[0]) // 2, (point_a[1] + point_b[1]) // 2)
-        self._draw_text(cv2, frame, f"{edge_state.edge.label} {edge_state.status}", midpoint, color)
-        for match in (edge_state.match_a, edge_state.match_b):
-            if match is None or match.node_tag_id is None:
-                continue
-            anchor = self._frame_point(frame, source_size, match.anchor)
-            node = node_by_id.get(match.node_tag_id)
-            if node is not None and match.slot_index is not None:
-                slot = self._frame_point(frame, source_size, node.slots[match.slot_index])
-                cv2.line(frame, anchor, slot, color, 2, cv2.LINE_AA)
-            self._draw_text(cv2, frame, match.status, (anchor[0] + 8, anchor[1] + 20), color)
+            source_node = self._connected_node_for_match(edge_state.match_b, node_by_id)
+            target_node = self._connected_node_for_match(edge_state.match_a, node_by_id)
+            label_position = self._draw_curved_arrow(
+                cv2,
+                frame,
+                point_b,
+                point_a,
+                color,
+                4,
+                self._node_center_point(frame, source_size, source_node),
+                self._node_center_point(frame, source_size, target_node),
+            )
+        cv2.circle(frame, point_a, 8, self._match_color(edge_state.match_a, color), 3, cv2.LINE_AA)
+        cv2.circle(frame, point_b, 8, self._match_color(edge_state.match_b, color), 3, cv2.LINE_AA)
+        self._draw_label_box(
+            cv2,
+            frame,
+            edge_state.edge.label,
+            label_position,
+            color,
+        )
 
-    def _draw_text(self, cv2, frame, text: str, origin: tuple[int, int], color: tuple[int, int, int]) -> None:
-        cv2.putText(frame, text, origin, cv2.FONT_HERSHEY_SIMPLEX, 0.62, (0, 0, 0), 4, cv2.LINE_AA)
-        cv2.putText(frame, text, origin, cv2.FONT_HERSHEY_SIMPLEX, 0.62, color, 2, cv2.LINE_AA)
+    def _match_color(self, match, fallback: tuple[int, int, int]) -> tuple[int, int, int]:
+        if match is None:
+            return fallback
+        return {
+            "connected": (0, 255, 0),
+            "too close": (0, 0, 255),
+            "too far": (0, 160, 255),
+            "wrong slot angle": (255, 0, 255),
+            "ambiguous": (180, 0, 255),
+            "floating": (160, 160, 160),
+        }.get(match.status, fallback)
+
+    def _draw_curved_arrow(
+        self,
+        cv2,
+        frame,
+        start: tuple[int, int],
+        end: tuple[int, int],
+        color: tuple[int, int, int],
+        thickness: int,
+        source_node_center: tuple[int, int] | None = None,
+        target_node_center: tuple[int, int] | None = None,
+    ) -> tuple[int, int]:
+        dx = end[0] - start[0]
+        dy = end[1] - start[1]
+        length = max(1.0, math.hypot(dx, dy))
+        handle = min(180.0, max(45.0, length * 0.34))
+
+        if source_node_center is not None or target_node_center is not None:
+            if source_node_center is None:
+                source_direction = (dx / length, dy / length)
+            else:
+                source_direction = self._unit_vector(
+                    (start[0] - source_node_center[0], start[1] - source_node_center[1]),
+                    fallback=(dx / length, dy / length),
+                )
+            if target_node_center is None:
+                target_direction = (-dx / length, -dy / length)
+            else:
+                target_direction = self._unit_vector(
+                    (end[0] - target_node_center[0], end[1] - target_node_center[1]),
+                    fallback=(-dx / length, -dy / length),
+                )
+            control_a = (start[0] + source_direction[0] * handle, start[1] + source_direction[1] * handle)
+            control_b = (end[0] + target_direction[0] * handle, end[1] + target_direction[1] * handle)
+        else:
+            normal = (-dy / length, dx / length)
+            curve_offset = min(120.0, max(38.0, length * 0.20))
+            control = (
+                (start[0] + end[0]) / 2.0 + normal[0] * curve_offset,
+                (start[1] + end[1]) / 2.0 + normal[1] * curve_offset,
+            )
+            control_a = (
+                start[0] + (2.0 / 3.0) * (control[0] - start[0]),
+                start[1] + (2.0 / 3.0) * (control[1] - start[1]),
+            )
+            control_b = (
+                end[0] + (2.0 / 3.0) * (control[0] - end[0]),
+                end[1] + (2.0 / 3.0) * (control[1] - end[1]),
+            )
+
+        points: list[tuple[int, int]] = []
+        for index in range(33):
+            t = index / 32.0
+            inv = 1.0 - t
+            x = (
+                inv * inv * inv * start[0]
+                + 3.0 * inv * inv * t * control_a[0]
+                + 3.0 * inv * t * t * control_b[0]
+                + t * t * t * end[0]
+            )
+            y = (
+                inv * inv * inv * start[1]
+                + 3.0 * inv * inv * t * control_a[1]
+                + 3.0 * inv * t * t * control_b[1]
+                + t * t * t * end[1]
+            )
+            points.append((int(round(x)), int(round(y))))
+
+        for first, second in zip(points, points[1:]):
+            cv2.line(frame, first, second, color, thickness, cv2.LINE_AA)
+
+        tangent = (end[0] - points[-3][0], end[1] - points[-3][1])
+        tangent_len = max(1.0, math.hypot(tangent[0], tangent[1]))
+        unit = (tangent[0] / tangent_len, tangent[1] / tangent_len)
+        side = (-unit[1], unit[0])
+        head_len = 24.0
+        head_width = 13.0
+        tip = end
+        base = (end[0] - unit[0] * head_len, end[1] - unit[1] * head_len)
+        left = (int(round(base[0] + side[0] * head_width)), int(round(base[1] + side[1] * head_width)))
+        right = (int(round(base[0] - side[0] * head_width)), int(round(base[1] - side[1] * head_width)))
+        import numpy as np
+
+        cv2.fillConvexPoly(frame, np.array([tip, left, right], dtype=np.int32), color, cv2.LINE_AA)
+        middle = points[len(points) // 2]
+        return middle
+
+    def _connected_node_for_match(self, match, node_by_id):
+        if match is None or match.status != "connected" or match.node_tag_id is None:
+            return None
+        return node_by_id.get(match.node_tag_id)
+
+    def _node_center_point(self, frame, source_size: tuple[int, int], node) -> tuple[int, int] | None:
+        if node is None:
+            return None
+        return self._frame_point(frame, source_size, node.center)
+
+    def _unit_vector(
+        self,
+        vector: tuple[float, float],
+        fallback: tuple[float, float],
+    ) -> tuple[float, float]:
+        size = math.hypot(vector[0], vector[1])
+        if size <= 1e-6:
+            return fallback
+        return (vector[0] / size, vector[1] / size)
+
+    def _draw_label_box(
+        self,
+        cv2,
+        frame,
+        text: str,
+        center: tuple[int, int],
+        color: tuple[int, int, int],
+    ) -> None:
+        scale = 0.82
+        thickness = 2
+        (text_width, text_height), baseline = cv2.getTextSize(text, cv2.FONT_HERSHEY_SIMPLEX, scale, thickness)
+        pad_x = 10
+        pad_y = 7
+        x1 = int(center[0] - text_width / 2 - pad_x)
+        y1 = int(center[1] - text_height / 2 - pad_y)
+        x2 = x1 + text_width + 2 * pad_x
+        y2 = y1 + text_height + baseline + 2 * pad_y
+        cv2.rectangle(frame, (x1, y1), (x2, y2), (0, 0, 0), -1)
+        cv2.rectangle(frame, (x1, y1), (x2, y2), color, 2)
+        cv2.putText(
+            frame,
+            text,
+            (x1 + pad_x, y2 - pad_y - baseline),
+            cv2.FONT_HERSHEY_SIMPLEX,
+            scale,
+            color,
+            thickness,
+            cv2.LINE_AA,
+        )
+
+    def _draw_text(
+        self,
+        cv2,
+        frame,
+        text: str,
+        origin: tuple[int, int],
+        color: tuple[int, int, int],
+        scale: float = 0.62,
+        thickness: int = 2,
+    ) -> None:
+        cv2.putText(frame, text, origin, cv2.FONT_HERSHEY_SIMPLEX, scale, (0, 0, 0), thickness + 3, cv2.LINE_AA)
+        cv2.putText(frame, text, origin, cv2.FONT_HERSHEY_SIMPLEX, scale, color, thickness, cv2.LINE_AA)
 
     def _frame_point(self, frame, source_size: tuple[int, int], point: tuple[float, float]) -> tuple[int, int]:
         source_width, source_height = source_size
@@ -823,18 +1162,18 @@ class ArcunoController:
 
     def _instruction_line(self) -> str:
         if self.phase == "calibration":
-            return "place A-B-C-D-E fixture, press c"
+            return "place A-B-C-D-E in one line; C tag sits on node's left side; press c"
         if self.phase == "calibration_collecting":
             elapsed = 0.0 if self.calibration_started_at is None else time.monotonic() - self.calibration_started_at
             return f"hold still: {len(self.calibration_samples)}/60 valid samples, {elapsed:.1f}s"
         if self.phase == "calibration_review":
-            return "press y to accept guess, n to enter A B C D E ids"
+            return "confirm when C tag is on the left side and circle/slot overlay matches"
         if self.phase == "nodes":
-            return "place nodes, press c; label in terminal; n for edges"
+            return "place nodes with tags on the left side; press c; label in terminal"
         if self.phase == "edges":
             return "place fully extended edges, press c; label/direction in terminal; n for debug"
         if self.phase == "debug":
-            return "live topology; confident connections emit triples"
+            return "live topology; e exports semantic triples to terminal"
         return ""
 
     def _source_size_warning(self, source_size: tuple[int, int]) -> str | None:

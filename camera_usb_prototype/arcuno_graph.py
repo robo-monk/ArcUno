@@ -50,6 +50,7 @@ class CalibrationResult:
     roles: CalibrationRoles
     node_center: Point
     role_centers: dict[str, Point]
+    left_axis_angle_rad: float
 
 
 @dataclass(frozen=True)
@@ -227,14 +228,17 @@ def calibrate_from_samples(
     e = averaged[roles.tag_e]
 
     node_center = midpoint(b.center, d.center)
-    local_offset = rotate(sub(node_center, c.center), -c.angle_rad)
-    slot_zero_angle = normalize_angle(angle_between(node_center, b.center) - c.angle_rad)
+    left_axis_angle = angle_between(node_center, b.center)
+    calibration_tag_angle = snap_calibration_tag_angle(left_axis_angle, c.angle_rad)
+    tag_offset = rotate(sub(node_center, c.center), -calibration_tag_angle)
+    slot_zero_angle = normalize_angle(left_axis_angle - calibration_tag_angle)
     connection_radius = (distance(node_center, b.center) + distance(node_center, d.center)) / 2.0
     full_edge_tag_distance = (distance(a.center, b.center) + distance(d.center, e.center)) / 2.0
     sigma = measured_position_sigma(samples, roles.as_tuple())
 
     calibration = CalibrationProfile(
-        node_tag_local_offset=local_offset,
+        node_tag_local_offset=tag_offset,
+        node_tag_reference_angle_rad=calibration_tag_angle,
         slot_zero_angle_rad=slot_zero_angle,
         slot_count=10,
         connection_radius=connection_radius,
@@ -259,6 +263,7 @@ def calibrate_from_samples(
             "D": d.center,
             "E": e.center,
         },
+        left_axis_angle_rad=left_axis_angle,
     )
 
 
@@ -267,13 +272,35 @@ def derive_node_instance(
     definition: NodeDefinition,
     detection: TagDetection,
 ) -> NodeInstance:
-    center = add(detection.center, rotate(calibration.node_tag_local_offset, detection.angle_rad))
+    return _derive_node_instance_with_angle(calibration, definition, detection, detection.angle_rad)
+
+
+def derive_calibration_node_instance(
+    calibration: CalibrationProfile,
+    definition: NodeDefinition,
+    detection: TagDetection,
+) -> NodeInstance:
+    return _derive_node_instance_with_angle(
+        calibration,
+        definition,
+        detection,
+        calibration.node_tag_reference_angle_rad,
+    )
+
+
+def _derive_node_instance_with_angle(
+    calibration: CalibrationProfile,
+    definition: NodeDefinition,
+    detection: TagDetection,
+    tag_angle: float,
+) -> NodeInstance:
+    center = add(detection.center, rotate(calibration.node_tag_local_offset, tag_angle))
     step = (2.0 * math.pi) / calibration.slot_count
     slots = tuple(
         add(
             center,
             mul(
-                unit_from_angle(detection.angle_rad + calibration.slot_zero_angle_rad + step * index),
+                unit_from_angle(tag_angle + calibration.slot_zero_angle_rad + step * index),
                 calibration.connection_radius,
             ),
         )
@@ -283,7 +310,7 @@ def derive_node_instance(
         tag_id=definition.tag_id,
         label=definition.label,
         center=center,
-        angle_rad=detection.angle_rad,
+        angle_rad=tag_angle,
         slots=slots,
     )
 
@@ -339,8 +366,8 @@ def match_endpoint(
     for node in nodes:
         vector = sub(anchor, node.center)
         radial_distance = length(vector)
-        radial_error = radial_distance - calibration.connection_radius
         slot_index, angular_error = nearest_slot(anchor, node, calibration)
+        radial_error = radial_distance - calibration.connection_radius
         absolute_radial_error = abs(radial_error)
         nearest_score = absolute_radial_error + calibration.connection_radius * angular_error
         if nearest is None or nearest_score < nearest[4]:
@@ -483,6 +510,13 @@ def nearest_slot(
     return index, abs(shortest_angle_delta(angle, slot_angle))
 
 
+def snap_calibration_tag_angle(node_axis_angle_rad: float, tag_angle_rad: float) -> float:
+    quarter_turn = math.pi / 2.0
+    delta = shortest_angle_delta(tag_angle_rad, node_axis_angle_rad)
+    turns = round(delta / quarter_turn)
+    return normalize_angle(node_axis_angle_rad + turns * quarter_turn)
+
+
 def add(a: Point, b: Point) -> Point:
     return (a[0] + b[0], a[1] + b[1])
 
@@ -557,11 +591,12 @@ def shortest_angle_delta(a: float, b: float) -> float:
 
 
 def circular_mean(values: Sequence[float]) -> float:
-    if not values:
+    items = list(values)
+    if not items:
         return 0.0
     return math.atan2(
-        sum(math.sin(value) for value in values),
-        sum(math.cos(value) for value in values),
+        sum(math.sin(value) for value in items),
+        sum(math.cos(value) for value in items),
     )
 
 

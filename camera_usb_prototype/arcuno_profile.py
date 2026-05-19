@@ -14,6 +14,7 @@ EdgeDirection = Literal["a_to_b", "b_to_a"]
 @dataclass(frozen=True)
 class CalibrationProfile:
     node_tag_local_offset: tuple[float, float]
+    node_tag_reference_angle_rad: float
     slot_zero_angle_rad: float
     slot_count: int
     connection_radius: float
@@ -111,6 +112,7 @@ def profile_from_dict(raw: dict[str, Any]) -> ArcunoProfile:
     if calibration_raw is not None:
         calibration = CalibrationProfile(
             node_tag_local_offset=_float_pair(calibration_raw["node_tag_local_offset"]),
+            node_tag_reference_angle_rad=float(calibration_raw.get("node_tag_reference_angle_rad", 0.0)),
             slot_zero_angle_rad=float(calibration_raw["slot_zero_angle_rad"]),
             slot_count=int(calibration_raw["slot_count"]),
             connection_radius=float(calibration_raw["connection_radius"]),

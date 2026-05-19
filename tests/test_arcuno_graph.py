@@ -10,11 +10,13 @@ from camera_usb_prototype.arcuno_graph import (
     TagDetection,
     calibrate_from_samples,
     detection_from_corners,
+    derive_calibration_node_instance,
     derive_node_instance,
     guess_calibration_roles,
     match_endpoint,
     pair_edge_tags,
     resolve_graph,
+    snap_calibration_tag_angle,
 )
 from camera_usb_prototype.arcuno_profile import (
     ArcunoProfile,
@@ -39,6 +41,7 @@ def tag(tag_id: int, x: float, y: float, angle: float = 0.0, size: float = 10.0)
 def simple_calibration() -> CalibrationProfile:
     return CalibrationProfile(
         node_tag_local_offset=(0.0, 0.0),
+        node_tag_reference_angle_rad=0.0,
         slot_zero_angle_rad=0.0,
         slot_count=10,
         connection_radius=100.0,
@@ -59,7 +62,7 @@ class ArcunoGraphTests(unittest.TestCase):
                 {
                     1: tag(1, 0 + jitter, 0),
                     2: tag(2, 100 + jitter, 0),
-                    3: tag(3, 150 + jitter, 20),
+                    3: tag(3, 150 + jitter, 20, math.pi + math.radians(4.0)),
                     4: tag(4, 200 + jitter, 0),
                     5: tag(5, 300 + jitter, 0),
                 }
@@ -75,11 +78,32 @@ class ArcunoGraphTests(unittest.TestCase):
         self.assertEqual(result.roles.as_tuple(), (1, 2, 3, 4, 5))
         self.assertAlmostEqual(result.node_center[0], 150.0)
         self.assertAlmostEqual(result.node_center[1], 0.0)
-        self.assertAlmostEqual(result.calibration.node_tag_local_offset[0], 0.0)
-        self.assertAlmostEqual(result.calibration.node_tag_local_offset[1], -20.0)
+        self.assertAlmostEqual(result.calibration.node_tag_local_offset[0], 0.0, places=5)
+        self.assertAlmostEqual(result.calibration.node_tag_local_offset[1], 20.0, places=5)
+        self.assertAlmostEqual(result.calibration.node_tag_reference_angle_rad, math.pi)
         self.assertAlmostEqual(result.calibration.connection_radius, 50.0)
         self.assertAlmostEqual(result.calibration.full_edge_tag_distance, 100.0)
         self.assertGreaterEqual(result.calibration.radial_tolerance, 16.0)
+
+    def test_calibration_captures_tag_relation_without_requiring_corner_direction(self) -> None:
+        result = calibrate_from_samples(
+            [
+                {
+                    1: tag(1, 0, 0),
+                    2: tag(2, 100, 0),
+                    3: tag(3, 150, 20, 0.0),
+                    4: tag(4, 200, 0),
+                    5: tag(5, 300, 0),
+                }
+            ],
+            CalibrationRoles(1, 2, 3, 4, 5),
+            source_width=1000,
+            source_height=1000,
+        )
+
+        self.assertAlmostEqual(result.calibration.node_tag_reference_angle_rad, 0.0)
+        self.assertAlmostEqual(result.calibration.node_tag_local_offset[0], 0.0)
+        self.assertAlmostEqual(result.calibration.node_tag_local_offset[1], -20.0)
 
     def test_guess_calibration_roles_by_collinear_order(self) -> None:
         detections = {
@@ -93,9 +117,10 @@ class ArcunoGraphTests(unittest.TestCase):
 
         self.assertEqual(guess_calibration_roles(detections).as_tuple(), (8, 9, 10, 11, 12))
 
-    def test_node_center_and_slots_follow_tag_pose(self) -> None:
+    def test_node_center_and_slots_follow_tag_orientation(self) -> None:
         calibration = CalibrationProfile(
             node_tag_local_offset=(0.0, -20.0),
+            node_tag_reference_angle_rad=0.0,
             slot_zero_angle_rad=0.0,
             slot_count=10,
             connection_radius=50.0,
@@ -117,6 +142,42 @@ class ArcunoGraphTests(unittest.TestCase):
         self.assertAlmostEqual(node.center[1], 500.0, places=5)
         self.assertAlmostEqual(node.slots[0][0], 520.0, places=5)
         self.assertAlmostEqual(node.slots[0][1], 550.0, places=5)
+        self.assertAlmostEqual(node.slots[2][0], 472.4471741852, places=5)
+        self.assertAlmostEqual(node.slots[2][1], 515.4508497187, places=5)
+
+    def test_calibration_angle_snaps_but_runtime_pose_remains_continuous(self) -> None:
+        calibration = CalibrationProfile(
+            node_tag_local_offset=(0.0, -20.0),
+            node_tag_reference_angle_rad=math.radians(3.0),
+            slot_zero_angle_rad=0.0,
+            slot_count=10,
+            connection_radius=50.0,
+            radial_tolerance=10.0,
+            angular_tolerance_rad=math.radians(12.0),
+            full_edge_tag_distance=100.0,
+            edge_pairing_tolerance=15.0,
+            source_width=1000,
+            source_height=1000,
+        )
+
+        snapped = snap_calibration_tag_angle(math.radians(3.0), math.radians(96.0))
+        self.assertAlmostEqual(snapped, math.radians(93.0))
+
+        node = derive_node_instance(
+            calibration,
+            NodeDefinition(tag_id=3, label="Person"),
+            tag(3, 500, 500, math.radians(96.0)),
+        )
+        self.assertAlmostEqual(node.angle_rad, math.radians(96.0))
+        self.assertAlmostEqual(node.center[0], 500.0 + 20.0 * math.sin(math.radians(96.0)), places=5)
+        self.assertAlmostEqual(node.center[1], 500.0 - 20.0 * math.cos(math.radians(96.0)), places=5)
+
+        calibration_preview = derive_calibration_node_instance(
+            calibration,
+            NodeDefinition(tag_id=3, label="Person"),
+            tag(3, 500, 500, math.radians(96.0)),
+        )
+        self.assertAlmostEqual(calibration_preview.angle_rad, math.radians(3.0))
 
     def test_edge_pairing_clean_ambiguous_and_unmatched(self) -> None:
         calibration = simple_calibration()
@@ -153,7 +214,7 @@ class ArcunoGraphTests(unittest.TestCase):
         self.assertEqual(match_endpoint((100, 0), [node], calibration).status, "connected")
         self.assertEqual(match_endpoint((80, 0), [node], calibration).status, "too close")
         self.assertEqual(match_endpoint((130, 0), [node], calibration).status, "too far")
-        off_angle = (100 * math.cos(math.radians(18)), 100 * math.sin(math.radians(18)))
+        off_angle = (100 * math.cos(math.radians(14)), 100 * math.sin(math.radians(14)))
         self.assertEqual(match_endpoint(off_angle, [node], calibration).status, "wrong slot angle")
 
         other = derive_node_instance(calibration, NodeDefinition(2, "B"), tag(2, 200, 0))
