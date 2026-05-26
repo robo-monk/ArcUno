@@ -21,44 +21,25 @@ from collections import deque
 from dataclasses import dataclass
 from pathlib import Path
 
-try:
-    from arcuno_graph import (
-        CalibrationResult,
-        CalibrationRoles,
-        EdgePairCandidate,
-        TagDetection,
-        calibrate_from_samples,
-        detection_from_corners,
-        derive_calibration_node_instance,
-        derive_node_instance,
-        pair_edge_tags,
-        resolve_graph,
-    )
-    from arcuno_profile import (
-        EdgeDefinition,
-        NodeDefinition,
-        load_profile,
-        save_profile,
-    )
-except ImportError:
-    from camera_usb_prototype.arcuno_graph import (
-        CalibrationResult,
-        CalibrationRoles,
-        EdgePairCandidate,
-        TagDetection,
-        calibrate_from_samples,
-        detection_from_corners,
-        derive_calibration_node_instance,
-        derive_node_instance,
-        pair_edge_tags,
-        resolve_graph,
-    )
-    from camera_usb_prototype.arcuno_profile import (
-        EdgeDefinition,
-        NodeDefinition,
-        load_profile,
-        save_profile,
-    )
+from arcuno.graph import (
+    CalibrationResult,
+    CalibrationRoles,
+    EdgePairCandidate,
+    TagDetection,
+    calibrate_from_samples,
+    connection_acceptance_radius,
+    detection_from_corners,
+    derive_calibration_node_instance,
+    derive_node_instance,
+    pair_edge_tags,
+    resolve_graph,
+)
+from arcuno.profile import (
+    EdgeDefinition,
+    NodeDefinition,
+    load_profile,
+    save_profile,
+)
 
 
 HEADER = struct.Struct(">4sQQQIII")
@@ -72,7 +53,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--bind", default="127.0.0.1", help="Host address to bind")
     parser.add_argument("--port", type=int, default=DEFAULT_PORT, help="TCP port")
     parser.add_argument("--dir", default="captures", help="Directory for received JPEGs")
-    parser.add_argument("--no-save", action="store_true", help="Receive frames without writing them")
+    parser.add_argument("--save", action="store_true", help="Write every received frame to --dir (off by default)")
     parser.add_argument("--max-frames", type=int, default=0, help="Stop after this many frames")
     parser.add_argument("--no-adb-reverse", action="store_true", help="Do not run adb reverse")
     parser.add_argument("--quiet", action="store_true", help="Only print summary lines")
@@ -221,6 +202,7 @@ class ArcunoController:
         self.calibration_review: CalibrationResult | None = None
         self.edge_pair_preview: tuple[EdgePairCandidate, ...] = ()
         self.last_triples_json = ""
+        self.last_edge_debug_json = ""
         self.current_debug_triples = ()
         print(f"Arcuno profile: {self.profile_path.resolve()}")
 
@@ -615,6 +597,11 @@ class ArcunoController:
         print("SEMANTIC_TRIPLES_BEGIN")
         print(json.dumps(triples, indent=2, sort_keys=True))
         print("SEMANTIC_TRIPLES_END")
+
+        print("SEMANTIC_TRIPLES_TEXT_BEGIN")
+        for triple in self.current_debug_triples:
+            print(f"{triple.source} {triple.predicate} {triple.target}")
+        print("SEMANTIC_TRIPLES_TEXT_END")
         input("Press Enter after copying the semantic triples to acknowledge export.")
         print("Semantic triples export acknowledged.")
 
@@ -737,6 +724,12 @@ class ArcunoController:
             if triples_json != self.last_triples_json:
                 print(f"TRIPLES {triples_json}")
                 self.last_triples_json = triples_json
+            edge_debug = self._edge_debug_payload(graph.edges)
+            edge_debug_json = json.dumps(edge_debug, sort_keys=True)
+            if edge_debug_json != self.last_edge_debug_json:
+                if edge_debug:
+                    print(f"EDGE_DEBUG {edge_debug_json}")
+                self.last_edge_debug_json = edge_debug_json
 
     def _draw_calibration_review(
         self,
@@ -766,6 +759,11 @@ class ArcunoController:
         cv2.circle(frame, center, 7, (0, 255, 0), -1, cv2.LINE_AA)
         radius = self._frame_length(frame, source_size, result.calibration.connection_radius)
         tolerance = self._frame_length(frame, source_size, result.calibration.radial_tolerance)
+        acceptance_radius = self._frame_length(frame, source_size, connection_acceptance_radius(result.calibration))
+        overlay = frame.copy()
+        cv2.circle(overlay, center, max(1, acceptance_radius), (0, 255, 0), -1, cv2.LINE_AA)
+        cv2.addWeighted(overlay, 0.07, frame, 0.93, 0, frame)
+        cv2.circle(frame, center, max(1, acceptance_radius), (80, 255, 80), 1, cv2.LINE_AA)
         cv2.circle(frame, center, max(1, radius), (0, 180, 0), 2, cv2.LINE_AA)
         cv2.circle(frame, center, max(1, radius - tolerance), (0, 100, 0), 1, cv2.LINE_AA)
         cv2.circle(frame, center, radius + tolerance, (0, 100, 0), 1, cv2.LINE_AA)
@@ -870,6 +868,35 @@ class ArcunoController:
         self._draw_direction_arrow(cv2, frame, center, left_axis, axis_len, (255, 0, 255), "node left / slot 0")
         self._draw_text(cv2, frame, "C tag relation captured from this pose", (center[0] + 18, center[1] + 62), (0, 255, 255), scale=0.7, thickness=2)
 
+    def _edge_debug_payload(self, edge_states) -> list[dict[str, object]]:
+        payload: list[dict[str, object]] = []
+        for edge_state in edge_states:
+            if edge_state.status == "connected":
+                continue
+            payload.append(
+                {
+                    "edge": edge_state.edge.label,
+                    "status": edge_state.status,
+                    "a": self._match_debug_payload(edge_state.edge.tag_id_a, edge_state.match_a),
+                    "b": self._match_debug_payload(edge_state.edge.tag_id_b, edge_state.match_b),
+                }
+            )
+        return payload
+
+    def _match_debug_payload(self, tag_id: int, match) -> dict[str, object]:
+        if match is None:
+            return {"tag_id": tag_id, "status": "missing"}
+        payload: dict[str, object] = {"tag_id": tag_id, "status": match.status}
+        if match.node_label is not None:
+            payload["nearest_node"] = match.node_label
+        if match.distance is not None:
+            payload["distance"] = round(match.distance, 1)
+        if match.acceptance_radius is not None:
+            payload["acceptance_radius"] = round(match.acceptance_radius, 1)
+        if match.candidate_count:
+            payload["candidate_count"] = match.candidate_count
+        return payload
+
     def _draw_direction_arrow(
         self,
         cv2,
@@ -889,8 +916,18 @@ class ArcunoController:
     def _draw_node(self, cv2, frame, source_size: tuple[int, int], node) -> None:
         center = self._frame_point(frame, source_size, node.center)
         if self.phase in ("debug", "nodes"):
-            radius = self._frame_length(frame, source_size, self.profile.calibration.connection_radius)
-            cv2.circle(frame, center, max(1, radius), (0, 255, 0), 2, cv2.LINE_AA)
+            connection_radius = self._frame_length(frame, source_size, self.profile.calibration.connection_radius)
+            if self.phase == "debug":
+                acceptance_radius = self._frame_length(
+                    frame,
+                    source_size,
+                    connection_acceptance_radius(self.profile.calibration),
+                )
+                overlay = frame.copy()
+                cv2.circle(overlay, center, max(1, acceptance_radius), (0, 255, 0), -1, cv2.LINE_AA)
+                cv2.addWeighted(overlay, 0.08, frame, 0.92, 0, frame)
+                cv2.circle(frame, center, max(1, acceptance_radius), (80, 255, 80), 1, cv2.LINE_AA)
+            cv2.circle(frame, center, max(1, connection_radius), (0, 255, 0), 2, cv2.LINE_AA)
         cv2.circle(frame, center, 8, (0, 255, 0), -1, cv2.LINE_AA)
         label_scale = 1.15 if self.phase == "debug" else 0.62
         label_thickness = 3 if self.phase == "debug" else 2
@@ -903,11 +940,12 @@ class ArcunoController:
             scale=label_scale,
             thickness=label_thickness,
         )
-        for index, slot in enumerate(node.slots):
-            position = self._frame_point(frame, source_size, slot)
-            cv2.circle(frame, position, 5, (0, 180, 255), 1, cv2.LINE_AA)
-            if index == 0:
-                cv2.circle(frame, position, 7, (0, 255, 255), 2, cv2.LINE_AA)
+        if self.phase != "debug":
+            for index, slot in enumerate(node.slots):
+                position = self._frame_point(frame, source_size, slot)
+                cv2.circle(frame, position, 5, (0, 180, 255), 1, cv2.LINE_AA)
+                if index == 0:
+                    cv2.circle(frame, position, 7, (0, 255, 255), 2, cv2.LINE_AA)
 
     def _draw_edge_pair_preview(
         self,
@@ -966,6 +1004,25 @@ class ArcunoController:
             )
         cv2.circle(frame, point_a, 8, self._match_color(edge_state.match_a, color), 3, cv2.LINE_AA)
         cv2.circle(frame, point_b, 8, self._match_color(edge_state.match_b, color), 3, cv2.LINE_AA)
+        if self.phase == "debug" and edge_state.status != "connected":
+            self._draw_endpoint_debug(
+                cv2,
+                frame,
+                point_a,
+                "A",
+                edge_state.edge.tag_id_a,
+                edge_state.match_a,
+                (-132, -18),
+            )
+            self._draw_endpoint_debug(
+                cv2,
+                frame,
+                point_b,
+                "B",
+                edge_state.edge.tag_id_b,
+                edge_state.match_b,
+                (16, 24),
+            )
         self._draw_label_box(
             cv2,
             frame,
@@ -973,6 +1030,42 @@ class ArcunoController:
             label_position,
             color,
         )
+
+    def _draw_endpoint_debug(
+        self,
+        cv2,
+        frame,
+        point: tuple[int, int],
+        endpoint_name: str,
+        tag_id: int,
+        match,
+        offset: tuple[int, int],
+    ) -> None:
+        self._draw_text(
+            cv2,
+            frame,
+            self._endpoint_debug_text(endpoint_name, tag_id, match),
+            (point[0] + offset[0], point[1] + offset[1]),
+            self._match_color(match, (0, 90, 255)),
+            scale=0.46,
+            thickness=1,
+        )
+
+    def _endpoint_debug_text(self, endpoint_name: str, tag_id: int, match) -> str:
+        prefix = f"{endpoint_name}{tag_id}"
+        if match is None:
+            return f"{prefix} missing"
+        if match.distance is None or match.acceptance_radius is None:
+            return f"{prefix} {match.status}"
+
+        distance_text = f"{match.distance:.0f}/{match.acceptance_radius:.0f}"
+        if match.status == "connected":
+            target = match.node_label or "node"
+            extra = f" x{match.candidate_count}" if match.candidate_count > 1 else ""
+            return f"{prefix} -> {target} {distance_text}{extra}"
+        if match.node_label:
+            return f"{prefix} {match.status} near {match.node_label} {distance_text}"
+        return f"{prefix} {match.status} {distance_text}"
 
     def _match_color(self, match, fallback: tuple[int, int, int]) -> tuple[int, int, int]:
         if match is None:
@@ -1433,7 +1526,7 @@ def handle_sequential_connection(conn: socket.socket, output_dir: Path, args: ar
 
         path = None
         save_started = time.monotonic()
-        if not args.no_save:
+        if args.save:
             path = save_frame(output_dir, frame.sequence, frame.sensor_ns, frame.payload)
         saved_at = time.monotonic()
 
@@ -1506,7 +1599,7 @@ def handle_live_connection(conn: socket.socket, output_dir: Path, args: argparse
 
             path = None
             save_started = time.monotonic()
-            if not args.no_save:
+            if args.save:
                 path = save_frame(output_dir, frame.sequence, frame.sensor_ns, frame.payload)
             save_ms = (time.monotonic() - save_started) * 1000.0
 
@@ -1557,7 +1650,7 @@ def main() -> int:
         except ImportError as exc:
             raise SystemExit(
                 "OpenCV is required for tag display. Run this script with the project env, "
-                "for example: uv run python camera_usb_prototype/receiver.py"
+                "for example: uv run python receiver.py"
             ) from exc
 
     if not args.no_adb_reverse:
@@ -1568,7 +1661,7 @@ def main() -> int:
         server.bind((args.bind, args.port))
         server.listen(1)
         print(f"listening on {args.bind}:{args.port}")
-        if not args.no_save:
+        if args.save:
             print(f"saving JPEGs to {output_dir.resolve()}")
 
         total = 0
@@ -1591,9 +1684,13 @@ def main() -> int:
                 return 0
 
 
-if __name__ == "__main__":
+def cli() -> None:
     try:
         raise SystemExit(main())
     except KeyboardInterrupt:
         print("\nstopped")
         raise SystemExit(130)
+
+
+if __name__ == "__main__":
+    cli()

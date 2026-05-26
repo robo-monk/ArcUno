@@ -1,14 +1,16 @@
 from __future__ import annotations
 
+import json
 import math
 import tempfile
 import unittest
 from pathlib import Path
 
-from camera_usb_prototype.arcuno_graph import (
+from arcuno.graph import (
     CalibrationRoles,
     TagDetection,
     calibrate_from_samples,
+    connection_acceptance_radius,
     detection_from_corners,
     derive_calibration_node_instance,
     derive_node_instance,
@@ -18,7 +20,7 @@ from camera_usb_prototype.arcuno_graph import (
     resolve_graph,
     snap_calibration_tag_angle,
 )
-from camera_usb_prototype.arcuno_profile import (
+from arcuno.profile import (
     ArcunoProfile,
     CalibrationProfile,
     EdgeDefinition,
@@ -46,6 +48,7 @@ def simple_calibration() -> CalibrationProfile:
         slot_count=10,
         connection_radius=100.0,
         radial_tolerance=10.0,
+        endpoint_acceptance_radius=110.0,
         angular_tolerance_rad=math.radians(12.0),
         full_edge_tag_distance=100.0,
         edge_pairing_tolerance=15.0,
@@ -82,6 +85,8 @@ class ArcunoGraphTests(unittest.TestCase):
         self.assertAlmostEqual(result.calibration.node_tag_local_offset[1], 20.0, places=5)
         self.assertAlmostEqual(result.calibration.node_tag_reference_angle_rad, math.pi)
         self.assertAlmostEqual(result.calibration.connection_radius, 50.0)
+        self.assertAlmostEqual(result.calibration.endpoint_acceptance_radius, 70.0)
+        self.assertAlmostEqual(connection_acceptance_radius(result.calibration), 70.0)
         self.assertAlmostEqual(result.calibration.full_edge_tag_distance, 100.0)
         self.assertGreaterEqual(result.calibration.radial_tolerance, 16.0)
 
@@ -125,6 +130,7 @@ class ArcunoGraphTests(unittest.TestCase):
             slot_count=10,
             connection_radius=50.0,
             radial_tolerance=10.0,
+            endpoint_acceptance_radius=60.0,
             angular_tolerance_rad=math.radians(12.0),
             full_edge_tag_distance=100.0,
             edge_pairing_tolerance=15.0,
@@ -153,6 +159,7 @@ class ArcunoGraphTests(unittest.TestCase):
             slot_count=10,
             connection_radius=50.0,
             radial_tolerance=10.0,
+            endpoint_acceptance_radius=60.0,
             angular_tolerance_rad=math.radians(12.0),
             full_edge_tag_distance=100.0,
             edge_pairing_tolerance=15.0,
@@ -207,18 +214,36 @@ class ArcunoGraphTests(unittest.TestCase):
         self.assertTrue(ambiguous.ambiguous)
         self.assertEqual(ambiguous.unmatched_tag_ids, (3,))
 
-    def test_endpoint_statuses(self) -> None:
+    def test_endpoint_matching_uses_node_acceptance_radius(self) -> None:
         calibration = simple_calibration()
         node = derive_node_instance(calibration, NodeDefinition(1, "A"), tag(1, 0, 0))
 
-        self.assertEqual(match_endpoint((100, 0), [node], calibration).status, "connected")
-        self.assertEqual(match_endpoint((80, 0), [node], calibration).status, "too close")
-        self.assertEqual(match_endpoint((130, 0), [node], calibration).status, "too far")
+        connected = match_endpoint((100, 0), [node], calibration)
+        self.assertEqual(connected.status, "connected")
+        self.assertEqual(connected.node_label, "A")
+        self.assertAlmostEqual(connected.distance, 100.0)
+        self.assertAlmostEqual(connected.acceptance_radius, 110.0)
+        self.assertEqual(connected.candidate_count, 1)
+
+        self.assertEqual(match_endpoint((80, 0), [node], calibration).status, "connected")
+        floating = match_endpoint((111, 0), [node], calibration)
+        self.assertEqual(floating.status, "floating")
+        self.assertEqual(floating.node_label, "A")
+        self.assertAlmostEqual(floating.distance, 111.0)
+        self.assertAlmostEqual(floating.acceptance_radius, 110.0)
         off_angle = (100 * math.cos(math.radians(14)), 100 * math.sin(math.radians(14)))
-        self.assertEqual(match_endpoint(off_angle, [node], calibration).status, "wrong slot angle")
+        self.assertEqual(match_endpoint(off_angle, [node], calibration).status, "connected")
+
+        closer_other = derive_node_instance(calibration, NodeDefinition(3, "C"), tag(3, 180, 0))
+        nearest = match_endpoint((100, 0), [node, closer_other], calibration)
+        self.assertEqual(nearest.status, "connected")
+        self.assertEqual(nearest.node_label, "C")
+        self.assertEqual(nearest.candidate_count, 2)
 
         other = derive_node_instance(calibration, NodeDefinition(2, "B"), tag(2, 200, 0))
-        self.assertEqual(match_endpoint((100, 0), [node, other], calibration).status, "ambiguous")
+        tie = match_endpoint((100, 0), [node, other], calibration)
+        self.assertEqual(tie.status, "connected")
+        self.assertEqual(tie.node_label, "A")
 
     def test_triple_direction(self) -> None:
         calibration = simple_calibration()
@@ -260,6 +285,33 @@ class ArcunoGraphTests(unittest.TestCase):
         self.assertEqual(loaded.calibration, profile.calibration)
         self.assertEqual(loaded.nodes, profile.nodes)
         self.assertEqual(loaded.edges, profile.edges)
+
+    def test_profile_loads_legacy_calibration_without_endpoint_acceptance_radius(self) -> None:
+        legacy = {
+            "schema_version": 1,
+            "calibration": {
+                "node_tag_local_offset": [0.0, 0.0],
+                "node_tag_reference_angle_rad": 0.0,
+                "slot_zero_angle_rad": 0.0,
+                "slot_count": 10,
+                "connection_radius": 100.0,
+                "radial_tolerance": 10.0,
+                "angular_tolerance_rad": math.radians(12.0),
+                "full_edge_tag_distance": 200.0,
+                "edge_pairing_tolerance": 20.0,
+                "source_width": 1000,
+                "source_height": 1000,
+            },
+            "nodes": [],
+            "edges": [],
+        }
+        with tempfile.TemporaryDirectory() as temp_dir:
+            path = Path(temp_dir) / "legacy_profile.json"
+            path.write_text(json.dumps(legacy), encoding="utf-8")
+            loaded = load_profile(path)
+
+        self.assertIsNotNone(loaded.calibration)
+        self.assertAlmostEqual(loaded.calibration.endpoint_acceptance_radius, 140.0)
 
 
 if __name__ == "__main__":

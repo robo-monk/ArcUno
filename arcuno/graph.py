@@ -5,20 +5,13 @@ import math
 from dataclasses import dataclass
 from typing import Mapping, Sequence
 
-try:
-    from arcuno_profile import (
-        CalibrationProfile,
-        DICTIONARY_NAME,
-        EdgeDefinition,
-        NodeDefinition,
-    )
-except ImportError:
-    from .arcuno_profile import (
-        CalibrationProfile,
-        DICTIONARY_NAME,
-        EdgeDefinition,
-        NodeDefinition,
-    )
+from .profile import (
+    CalibrationProfile,
+    DICTIONARY_NAME,
+    EdgeDefinition,
+    NodeDefinition,
+    endpoint_acceptance_margin,
+)
 
 
 Point = tuple[float, float]
@@ -87,6 +80,8 @@ class EndpointMatch:
     distance: float | None = None
     radial_error: float | None = None
     angular_error_rad: float | None = None
+    acceptance_radius: float | None = None
+    candidate_count: int = 0
 
 
 @dataclass(frozen=True)
@@ -232,9 +227,16 @@ def calibrate_from_samples(
     calibration_tag_angle = snap_calibration_tag_angle(left_axis_angle, c.angle_rad)
     tag_offset = rotate(sub(node_center, c.center), -calibration_tag_angle)
     slot_zero_angle = normalize_angle(left_axis_angle - calibration_tag_angle)
-    connection_radius = (distance(node_center, b.center) + distance(node_center, d.center)) / 2.0
+    left_endpoint_radius = distance(node_center, b.center)
+    right_endpoint_radius = distance(node_center, d.center)
+    connection_radius = (left_endpoint_radius + right_endpoint_radius) / 2.0
     full_edge_tag_distance = (distance(a.center, b.center) + distance(d.center, e.center)) / 2.0
     sigma = measured_position_sigma(samples, roles.as_tuple())
+    radial_tolerance = max(16.0, 4.0 * sigma)
+    endpoint_acceptance_radius = max(left_endpoint_radius, right_endpoint_radius) + endpoint_acceptance_margin(
+        radial_tolerance,
+        full_edge_tag_distance,
+    )
 
     calibration = CalibrationProfile(
         node_tag_local_offset=tag_offset,
@@ -242,7 +244,8 @@ def calibrate_from_samples(
         slot_zero_angle_rad=slot_zero_angle,
         slot_count=10,
         connection_radius=connection_radius,
-        radial_tolerance=max(16.0, 4.0 * sigma),
+        radial_tolerance=radial_tolerance,
+        endpoint_acceptance_radius=endpoint_acceptance_radius,
         angular_tolerance_rad=math.radians(12.0),
         full_edge_tag_distance=full_edge_tag_distance,
         edge_pairing_tolerance=max(24.0, full_edge_tag_distance * 0.12, 4.0 * sigma),
@@ -361,74 +364,58 @@ def match_endpoint(
     calibration: CalibrationProfile,
 ) -> EndpointMatch:
     candidates: list[EndpointMatch] = []
-    nearest: tuple[NodeInstance, int, float, float, float] | None = None
+    acceptance_radius = connection_acceptance_radius(calibration)
+    nearest: tuple[NodeInstance, float] | None = None
 
     for node in nodes:
-        vector = sub(anchor, node.center)
-        radial_distance = length(vector)
-        slot_index, angular_error = nearest_slot(anchor, node, calibration)
-        radial_error = radial_distance - calibration.connection_radius
-        absolute_radial_error = abs(radial_error)
-        nearest_score = absolute_radial_error + calibration.connection_radius * angular_error
-        if nearest is None or nearest_score < nearest[4]:
-            nearest = (node, slot_index, radial_distance, radial_error, angular_error)
-        if (
-            absolute_radial_error <= calibration.radial_tolerance
-            and angular_error <= calibration.angular_tolerance_rad
-        ):
+        radial_distance = distance(anchor, node.center)
+        if nearest is None or radial_distance < nearest[1]:
+            nearest = (node, radial_distance)
+        if radial_distance <= acceptance_radius:
             candidates.append(
                 EndpointMatch(
                     status="connected",
                     anchor=anchor,
                     node_tag_id=node.tag_id,
                     node_label=node.label,
-                    slot_index=slot_index,
                     distance=radial_distance,
-                    radial_error=radial_error,
-                    angular_error_rad=angular_error,
+                    radial_error=radial_distance - acceptance_radius,
+                    acceptance_radius=acceptance_radius,
                 )
             )
 
-    if len(candidates) == 1:
-        return candidates[0]
-    if len(candidates) > 1:
-        best = min(
-            candidates,
-            key=lambda item: abs(item.radial_error or 0.0) + (item.angular_error_rad or 0.0),
-        )
+    if candidates:
+        best = min(candidates, key=lambda item: item.distance or 0.0)
         return EndpointMatch(
-            status="ambiguous",
-            anchor=anchor,
+            status=best.status,
+            anchor=best.anchor,
             node_tag_id=best.node_tag_id,
             node_label=best.node_label,
             slot_index=best.slot_index,
             distance=best.distance,
             radial_error=best.radial_error,
             angular_error_rad=best.angular_error_rad,
+            acceptance_radius=best.acceptance_radius,
+            candidate_count=len(candidates),
         )
 
     if nearest is None:
-        return EndpointMatch(status="floating", anchor=anchor)
+        return EndpointMatch(status="floating", anchor=anchor, acceptance_radius=acceptance_radius)
 
-    node, slot_index, radial_distance, radial_error, angular_error = nearest
-    if radial_error < -calibration.radial_tolerance:
-        status = "too close"
-    elif radial_error > calibration.radial_tolerance:
-        status = "too far"
-    elif angular_error > calibration.angular_tolerance_rad:
-        status = "wrong slot angle"
-    else:
-        status = "floating"
+    node, radial_distance = nearest
     return EndpointMatch(
-        status=status,
+        status="floating",
         anchor=anchor,
         node_tag_id=node.tag_id,
         node_label=node.label,
-        slot_index=slot_index,
         distance=radial_distance,
-        radial_error=radial_error,
-        angular_error_rad=angular_error,
+        radial_error=radial_distance - acceptance_radius,
+        acceptance_radius=acceptance_radius,
     )
+
+
+def connection_acceptance_radius(calibration: CalibrationProfile) -> float:
+    return calibration.endpoint_acceptance_radius
 
 
 def resolve_graph(

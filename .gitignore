@@ -1,0 +1,15 @@
+.DS_Store
+__pycache__/
+*.pyc
+.venv/
+.python-version
+
+# Captured frames from the receiver (--save)
+captures/
+
+# User-specific calibration / graph state generated at runtime
+arcuno_profile.json
+
+# Android build outputs
+android/build/
+android/debug.keystore

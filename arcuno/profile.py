@@ -8,7 +8,20 @@ from typing import Any, Literal
 
 SCHEMA_VERSION = 1
 DICTIONARY_NAME = "DICT_4X4_100"
+ENDPOINT_ACCEPTANCE_EDGE_FRACTION = 0.20
 EdgeDirection = Literal["a_to_b", "b_to_a"]
+
+
+def endpoint_acceptance_margin(radial_tolerance: float, full_edge_tag_distance: float) -> float:
+    return max(radial_tolerance, full_edge_tag_distance * ENDPOINT_ACCEPTANCE_EDGE_FRACTION)
+
+
+def default_endpoint_acceptance_radius(
+    connection_radius: float,
+    radial_tolerance: float,
+    full_edge_tag_distance: float,
+) -> float:
+    return connection_radius + endpoint_acceptance_margin(radial_tolerance, full_edge_tag_distance)
 
 
 @dataclass(frozen=True)
@@ -19,6 +32,7 @@ class CalibrationProfile:
     slot_count: int
     connection_radius: float
     radial_tolerance: float
+    endpoint_acceptance_radius: float
     angular_tolerance_rad: float
     full_edge_tag_distance: float
     edge_pairing_tolerance: float
@@ -110,15 +124,28 @@ def profile_from_dict(raw: dict[str, Any]) -> ArcunoProfile:
     calibration_raw = raw.get("calibration")
     calibration = None
     if calibration_raw is not None:
+        connection_radius = float(calibration_raw["connection_radius"])
+        radial_tolerance = float(calibration_raw["radial_tolerance"])
+        full_edge_tag_distance = float(calibration_raw["full_edge_tag_distance"])
         calibration = CalibrationProfile(
             node_tag_local_offset=_float_pair(calibration_raw["node_tag_local_offset"]),
             node_tag_reference_angle_rad=float(calibration_raw.get("node_tag_reference_angle_rad", 0.0)),
             slot_zero_angle_rad=float(calibration_raw["slot_zero_angle_rad"]),
             slot_count=int(calibration_raw["slot_count"]),
-            connection_radius=float(calibration_raw["connection_radius"]),
-            radial_tolerance=float(calibration_raw["radial_tolerance"]),
+            connection_radius=connection_radius,
+            radial_tolerance=radial_tolerance,
+            endpoint_acceptance_radius=float(
+                calibration_raw.get(
+                    "endpoint_acceptance_radius",
+                    default_endpoint_acceptance_radius(
+                        connection_radius,
+                        radial_tolerance,
+                        full_edge_tag_distance,
+                    ),
+                )
+            ),
             angular_tolerance_rad=float(calibration_raw["angular_tolerance_rad"]),
-            full_edge_tag_distance=float(calibration_raw["full_edge_tag_distance"]),
+            full_edge_tag_distance=full_edge_tag_distance,
             edge_pairing_tolerance=float(calibration_raw["edge_pairing_tolerance"]),
             source_width=int(calibration_raw["source_width"]),
             source_height=int(calibration_raw["source_height"]),
