@@ -30,8 +30,8 @@ sdkmanager --sdk_root="$ANDROID_SDK_ROOT" \
 ## Run
 
 ```bash
-./run.sh                       # default port 27183, JPEG quality 88, ultrawide
-./run.sh 27183 88 main         # main/logical back camera
+./run.sh                       # default port 27183, JPEG quality 88, main/logical back camera
+./run.sh 27183 88 ultrawide    # ultra-wide physical camera
 ```
 
 `run.sh` runs `adb reverse tcp:$PORT tcp:$PORT` and launches the app with the
@@ -63,9 +63,10 @@ N bytes   JPEG payload
 ## Notes
 
 The Pixel 7a exposed `4624 x 3472` as the largest logical/main back-camera JPEG
-stream, and its ultra-wide physical camera exposed `4208 x 3120`. In `ultrawide`
-mode, the app opens the logical back camera and binds the JPEG and preview
-outputs to the shortest-focal-length physical camera.
+stream, and its ultra-wide physical camera exposed `4208 x 3120`. By default,
+the app uses the logical/main back camera. In `ultrawide` mode, the app opens
+the logical back camera and binds the JPEG and preview outputs to the
+shortest-focal-length physical camera.
 
 Capture is intentionally simple: a small YUV preview stream stays active for
 AE/AF, full-resolution JPEGs are captured one at a time, each is copied out of

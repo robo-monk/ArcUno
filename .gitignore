@@ -9,6 +9,7 @@ captures/
 
 # User-specific calibration / graph state generated at runtime
 arcuno_profile.json
+.arcuno_receiver_settings.json
 
 # Android build outputs
 android/build/

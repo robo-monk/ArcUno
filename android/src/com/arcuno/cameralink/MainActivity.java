@@ -61,7 +61,7 @@ public final class MainActivity extends Activity {
     private static final String HOST = "127.0.0.1";
     private static final int DEFAULT_PORT = 27183;
     private static final int DEFAULT_JPEG_QUALITY = 88;
-    private static final String DEFAULT_CAMERA_MODE = "ultrawide";
+    private static final String DEFAULT_CAMERA_MODE = "main";
     private static final int SEND_QUEUE_CAPACITY = 1;
     private static final byte[] MAGIC = new byte[]{'A', 'R', 'C', '1'};
 

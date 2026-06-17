@@ -4,7 +4,7 @@ set -euo pipefail
 APP_ID="com.arcuno.cameralink"
 PORT="${1:-27183}"
 JPEG_QUALITY="${2:-88}"
-CAMERA_MODE="${3:-ultrawide}"
+CAMERA_MODE="${3:-main}"
 
 adb reverse "tcp:$PORT" "tcp:$PORT"
 adb shell am force-stop "$APP_ID"

@@ -49,8 +49,9 @@ uv sync
    uv run arcuno-receive --arcuno
    ```
 
-In the OpenCV window: `c` capture, `y` confirm, `n` next / manual ids, `b` back,
-`r` redo phase, `s` save, `e` export triples, `q` / Esc quit.
+The OpenCV window starts fullscreen by default. In the window: `c` capture, `y`
+confirm, `n` next / manual ids, `b` back, `r` redo phase, `s` save, `e` export
+triples, `Shift+R` rotate the view by 90 degrees, `q` / Esc quit.
 
 ## Useful flags
 
@@ -58,9 +59,15 @@ In the OpenCV window: `c` capture, `y` confirm, `n` next / manual ids, `b` back,
 | --- | --- |
 | `--save --dir captures` | persist every received JPEG (off by default) |
 | `--no-window` | headless mode; disables OpenCV display and `--arcuno` |
+| `--windowed` | use a normal OpenCV window instead of fullscreen |
 | `--decode-reduction {1,2,4,8}` | speed up live display (2 is the default) |
 | `--profile path.json` | use a non-default calibration profile |
+| `--settings path.json` | use a non-default receiver display settings file |
 | `--max-frames N` | stop after N frames |
+
+View rotation affects the camera image only; the HUD, controls, and graph labels
+stay upright. The setting is saved to `.arcuno_receiver_settings.json` by
+default and is reused across relaunches.
 
 ## Tests
 

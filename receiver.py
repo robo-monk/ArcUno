@@ -46,6 +46,7 @@ HEADER = struct.Struct(">4sQQQIII")
 MAGIC = b"ARC1"
 DEFAULT_PORT = 27183
 WINDOW_NAME = "Arcuno Camera Link"
+DEFAULT_SETTINGS_PATH = Path(".arcuno_receiver_settings.json")
 
 
 def parse_args() -> argparse.Namespace:
@@ -58,6 +59,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--no-adb-reverse", action="store_true", help="Do not run adb reverse")
     parser.add_argument("--quiet", action="store_true", help="Only print summary lines")
     parser.add_argument("--no-window", action="store_true", help="Disable OpenCV display/detection")
+    parser.add_argument("--windowed", action="store_true", help="Do not make the OpenCV display fullscreen")
     parser.add_argument(
         "--decode-reduction",
         type=int,
@@ -82,7 +84,99 @@ def parse_args() -> argparse.Namespace:
         default=Path("arcuno_profile.json"),
         help="Arcuno JSON profile path",
     )
+    parser.add_argument(
+        "--settings",
+        type=Path,
+        default=DEFAULT_SETTINGS_PATH,
+        help="Receiver display settings path",
+    )
     return parser.parse_args()
+
+
+@dataclass
+class ReceiverSettings:
+    display_rotation_steps: int = 0
+
+
+def load_receiver_settings(path: Path) -> ReceiverSettings:
+    if not path.exists():
+        return ReceiverSettings()
+    try:
+        with path.open("r", encoding="utf-8") as handle:
+            raw = json.load(handle)
+        degrees = int(raw.get("display_rotation_degrees", 0))
+        if degrees % 90 != 0:
+            raise ValueError("display_rotation_degrees must be a multiple of 90")
+        return ReceiverSettings(display_rotation_steps=(degrees // 90) % 4)
+    except (OSError, ValueError, TypeError, json.JSONDecodeError) as exc:
+        print(f"Could not load receiver settings from {path}: {exc}", file=sys.stderr)
+        return ReceiverSettings()
+
+
+def save_receiver_settings(path: Path, settings: ReceiverSettings) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    temp_path = path.with_suffix(path.suffix + ".tmp")
+    with temp_path.open("w", encoding="utf-8") as handle:
+        json.dump(
+            {
+                "schema_version": 1,
+                "display_rotation_degrees": (settings.display_rotation_steps % 4) * 90,
+            },
+            handle,
+            indent=2,
+            sort_keys=True,
+        )
+        handle.write("\n")
+    os.replace(temp_path, path)
+
+
+def unrotated_display_size(display_shape: tuple[int, ...], rotation_steps: int) -> tuple[int, int]:
+    height, width = display_shape[:2]
+    if rotation_steps % 2:
+        return height, width
+    return width, height
+
+
+def source_point_to_display_point(
+    display_shape: tuple[int, ...],
+    source_size: tuple[int, int],
+    point: tuple[float, float],
+    rotation_steps: int,
+) -> tuple[int, int]:
+    source_width, source_height = source_size
+    if source_width <= 0 or source_height <= 0:
+        return (int(round(point[0])), int(round(point[1])))
+
+    unrotated_width, unrotated_height = unrotated_display_size(display_shape, rotation_steps)
+    x = point[0] * unrotated_width / float(source_width)
+    y = point[1] * unrotated_height / float(source_height)
+    steps = rotation_steps % 4
+    if steps == 1:
+        x, y = unrotated_height - y, x
+    elif steps == 2:
+        x, y = unrotated_width - x, unrotated_height - y
+    elif steps == 3:
+        x, y = y, unrotated_width - x
+
+    height, width = display_shape[:2]
+    return (
+        max(0, min(width - 1, int(round(x)))),
+        max(0, min(height - 1, int(round(y)))),
+    )
+
+
+def source_length_to_display_length(
+    display_shape: tuple[int, ...],
+    source_size: tuple[int, int],
+    value: float,
+    rotation_steps: int,
+) -> int:
+    source_width, source_height = source_size
+    if source_width <= 0 or source_height <= 0:
+        return int(round(value))
+    unrotated_width, unrotated_height = unrotated_display_size(display_shape, rotation_steps)
+    scale = ((unrotated_width / float(source_width)) + (unrotated_height / float(source_height))) / 2.0
+    return int(round(value * scale))
 
 
 def configure_adb_reverse(port: int) -> None:
@@ -204,6 +298,7 @@ class ArcunoController:
         self.last_triples_json = ""
         self.last_edge_debug_json = ""
         self.current_debug_triples = ()
+        self.display_rotation_steps = 0
         print(f"Arcuno profile: {self.profile_path.resolve()}")
 
     def _initial_phase(self) -> str:
@@ -247,6 +342,9 @@ class ArcunoController:
         if self.frozen_frame is not None:
             return self.frozen_frame.copy(), dict(self.frozen_detections), self.frozen_source_size
         return live_frame, live_detections, live_source_size
+
+    def set_display_rotation(self, steps: int) -> None:
+        self.display_rotation_steps = steps % 4
 
     def handle_key(self, key: int) -> None:
         if key in (255, -1):
@@ -1229,19 +1327,10 @@ class ArcunoController:
         cv2.putText(frame, text, origin, cv2.FONT_HERSHEY_SIMPLEX, scale, color, thickness, cv2.LINE_AA)
 
     def _frame_point(self, frame, source_size: tuple[int, int], point: tuple[float, float]) -> tuple[int, int]:
-        source_width, source_height = source_size
-        if source_width <= 0 or source_height <= 0:
-            return (int(round(point[0])), int(round(point[1])))
-        scale_x = frame.shape[1] / float(source_width)
-        scale_y = frame.shape[0] / float(source_height)
-        return (int(round(point[0] * scale_x)), int(round(point[1] * scale_y)))
+        return source_point_to_display_point(frame.shape, source_size, point, self.display_rotation_steps)
 
     def _frame_length(self, frame, source_size: tuple[int, int], value: float) -> int:
-        source_width, source_height = source_size
-        if source_width <= 0 or source_height <= 0:
-            return int(round(value))
-        scale = ((frame.shape[1] / float(source_width)) + (frame.shape[0] / float(source_height))) / 2.0
-        return int(round(value * scale))
+        return source_length_to_display_length(frame.shape, source_size, value, self.display_rotation_steps)
 
     def _phase_title(self) -> str:
         return {
@@ -1282,7 +1371,15 @@ class ArcunoController:
 
 
 class TagViewer:
-    def __init__(self, window_width: int, decode_reduction: int, arcuno: bool, profile_path: Path) -> None:
+    def __init__(
+        self,
+        window_width: int,
+        decode_reduction: int,
+        arcuno: bool,
+        profile_path: Path,
+        settings_path: Path,
+        fullscreen: bool,
+    ) -> None:
         import cv2
         import numpy as np
 
@@ -1290,19 +1387,25 @@ class TagViewer:
         self.np = np
         self.window_width = window_width
         self.decode_reduction = decode_reduction
+        self.settings_path = settings_path
+        self.settings = load_receiver_settings(settings_path)
+        self.rotation_button_rect: tuple[int, int, int, int] | None = None
         self.decode_flag = {
             1: cv2.IMREAD_COLOR,
             2: cv2.IMREAD_REDUCED_COLOR_2,
             4: cv2.IMREAD_REDUCED_COLOR_4,
             8: cv2.IMREAD_REDUCED_COLOR_8,
         }[decode_reduction]
+        if hasattr(cv2, "setUseOptimized"):
+            cv2.setUseOptimized(True)
         dictionary = cv2.aruco.getPredefinedDictionary(cv2.aruco.DICT_4X4_100)
         parameters = cv2.aruco.DetectorParameters()
         self.detector = cv2.aruco.ArucoDetector(dictionary, parameters)
         self.arcuno = ArcunoController(profile_path) if arcuno else None
         cv2.namedWindow(WINDOW_NAME, cv2.WINDOW_NORMAL)
-        if self.arcuno is not None:
-            cv2.setMouseCallback(WINDOW_NAME, self.arcuno.handle_mouse, cv2)
+        if fullscreen:
+            cv2.setWindowProperty(WINDOW_NAME, cv2.WND_PROP_FULLSCREEN, cv2.WINDOW_FULLSCREEN)
+        cv2.setMouseCallback(WINDOW_NAME, self.handle_mouse)
 
     def annotate_and_show(
         self,
@@ -1330,49 +1433,19 @@ class TagViewer:
             detected_ids = [int(value) for value in ids.flatten()]
 
         if self.arcuno is None:
-            if ids is not None and len(ids) > 0:
-                cv2.aruco.drawDetectedMarkers(frame, corners, ids)
-                for marker_corners, marker_id in zip(corners, detected_ids):
-                    points = marker_corners.reshape((4, 2))
-                    center_x = int(points[:, 0].mean())
-                    center_y = int(points[:, 1].mean())
-                    label = f"ID {marker_id}"
-                    font_scale = max(0.65, min(1.45, frame.shape[1] / 1600.0))
-                    thickness = max(2, int(round(font_scale * 2.0)))
-                    cv2.putText(
-                        frame,
-                        label,
-                        (center_x + 18, center_y - 18),
-                        cv2.FONT_HERSHEY_SIMPLEX,
-                        font_scale,
-                        (0, 0, 0),
-                        thickness + 4,
-                        cv2.LINE_AA,
-                    )
-                    cv2.putText(
-                        frame,
-                        label,
-                        (center_x + 18, center_y - 18),
-                        cv2.FONT_HERSHEY_SIMPLEX,
-                        font_scale,
-                        (0, 255, 255),
-                        thickness,
-                        cv2.LINE_AA,
-                    )
-
+            display = self._prepare_camera_display(frame)
+            self._draw_detected_markers(display, corners, detected_ids, frame.shape, source_size)
             hud_lines = [
                 f"frame {sequence:08d}  {width}x{height}",
                 f"tags: {len(detected_ids)}"
                 + (f"  ids: {', '.join(str(value) for value in detected_ids)}" if detected_ids else ""),
                 f"{fps:.2f} fps  {mbps:.1f} MB/s",
             ]
-            self._draw_hud(frame, hud_lines)
-
-            display = self._resize_for_window(frame)
+            self._draw_hud(display, hud_lines)
+            self._draw_view_controls(display)
             cv2.imshow(WINDOW_NAME, display)
             key = cv2.waitKey(1) & 0xFF
-            if key == ord("q") or key == 27:
-                raise KeyboardInterrupt
+            self._handle_display_key(key)
 
             return detected_ids
 
@@ -1383,25 +1456,25 @@ class TagViewer:
             detections,
             source_size,
         )
+        display = self._prepare_camera_display(render_frame)
+        self.arcuno.set_display_rotation(self.settings.display_rotation_steps)
         hud_lines = self.arcuno.draw(
             cv2,
             np,
-            render_frame,
+            display,
             render_detections,
             render_source_size,
             sequence,
             fps,
             mbps,
         )
-        self._draw_hud(render_frame, hud_lines)
-
-        display = self._resize_for_window(render_frame)
+        self._draw_hud(display, hud_lines)
         self.arcuno.draw_controls(cv2, display)
+        self._draw_view_controls(display)
         cv2.imshow(WINDOW_NAME, display)
         key = cv2.waitKey(1) & 0xFF
-        if key == ord("q") or key == 27:
-            raise KeyboardInterrupt
-        self.arcuno.handle_key(key)
+        if not self._handle_display_key(key):
+            self.arcuno.handle_key(key)
         self.arcuno.handle_pending_actions()
 
         return detected_ids
@@ -1429,11 +1502,138 @@ class TagViewer:
 
     def pump_events(self) -> None:
         key = self.cv2.waitKey(1) & 0xFF
-        if key == ord("q") or key == 27:
-            raise KeyboardInterrupt
+        handled = self._handle_display_key(key)
+        if self.arcuno is not None:
+            if not handled:
+                self.arcuno.handle_key(key)
+            self.arcuno.handle_pending_actions()
 
     def close(self) -> None:
         self.cv2.destroyWindow(WINDOW_NAME)
+
+    def handle_mouse(self, event: int, x: int, y: int, flags: int, param) -> None:
+        cv2 = self.cv2
+        if event == cv2.EVENT_LBUTTONDOWN and self.rotation_button_rect is not None:
+            x1, y1, x2, y2 = self.rotation_button_rect
+            if x1 <= x <= x2 and y1 <= y <= y2:
+                self._rotate_display_clockwise()
+                return
+        if self.arcuno is not None:
+            self.arcuno.handle_mouse(event, x, y, flags, cv2)
+
+    def _handle_display_key(self, key: int) -> bool:
+        if key in (255, -1):
+            return False
+        if key == ord("q") or key == 27:
+            raise KeyboardInterrupt
+        if key == ord("R"):
+            self._rotate_display_clockwise()
+            return True
+        return False
+
+    def _rotate_display_clockwise(self) -> None:
+        self.settings.display_rotation_steps = (self.settings.display_rotation_steps + 1) % 4
+        save_receiver_settings(self.settings_path, self.settings)
+        print(f"Display rotation: {self.settings.display_rotation_steps * 90} degrees")
+
+    def _prepare_camera_display(self, frame):
+        display = self._resize_for_window(frame)
+        return self._rotate_for_display(display)
+
+    def _draw_detected_markers(
+        self,
+        display,
+        corners,
+        detected_ids: list[int],
+        decoded_shape: tuple[int, ...],
+        source_size: tuple[int, int],
+    ) -> None:
+        if not detected_ids:
+            return
+        scale_x = source_size[0] / float(decoded_shape[1])
+        scale_y = source_size[1] / float(decoded_shape[0])
+        font_scale = max(0.65, min(1.45, display.shape[1] / 1600.0))
+        thickness = max(2, int(round(font_scale * 2.0)))
+        for marker_corners, marker_id in zip(corners, detected_ids):
+            points = marker_corners.reshape((4, 2))
+            display_points = [
+                source_point_to_display_point(
+                    display.shape,
+                    source_size,
+                    (float(point[0]) * scale_x, float(point[1]) * scale_y),
+                    self.settings.display_rotation_steps,
+                )
+                for point in points
+            ]
+            self.cv2.polylines(
+                display,
+                [self.np.array(display_points, dtype=self.np.int32)],
+                True,
+                (0, 255, 255),
+                2,
+                self.cv2.LINE_AA,
+            )
+            center_x = int(round(sum(point[0] for point in display_points) / len(display_points)))
+            center_y = int(round(sum(point[1] for point in display_points) / len(display_points)))
+            label = f"ID {marker_id}"
+            self.cv2.putText(
+                display,
+                label,
+                (center_x + 18, center_y - 18),
+                self.cv2.FONT_HERSHEY_SIMPLEX,
+                font_scale,
+                (0, 0, 0),
+                thickness + 4,
+                self.cv2.LINE_AA,
+            )
+            self.cv2.putText(
+                display,
+                label,
+                (center_x + 18, center_y - 18),
+                self.cv2.FONT_HERSHEY_SIMPLEX,
+                font_scale,
+                (0, 255, 255),
+                thickness,
+                self.cv2.LINE_AA,
+            )
+
+    def _rotate_for_display(self, frame):
+        steps = self.settings.display_rotation_steps % 4
+        if steps == 1:
+            return self.cv2.rotate(frame, self.cv2.ROTATE_90_CLOCKWISE)
+        if steps == 2:
+            return self.cv2.rotate(frame, self.cv2.ROTATE_180)
+        if steps == 3:
+            return self.cv2.rotate(frame, self.cv2.ROTATE_90_COUNTERCLOCKWISE)
+        return frame
+
+    def _draw_view_controls(self, display) -> None:
+        cv2 = self.cv2
+        _height, width = display.shape[:2]
+        label = f"Rotate {self.settings.display_rotation_steps * 90} deg"
+        text_size, baseline = cv2.getTextSize(label, cv2.FONT_HERSHEY_SIMPLEX, 0.46, 1)
+        pad_x = 10
+        pad_y = 7
+        button_width = text_size[0] + 2 * pad_x
+        button_height = text_size[1] + baseline + 2 * pad_y
+        x2 = width - 14
+        y1 = 14
+        x1 = max(8, x2 - button_width)
+        x2 = min(width - 8, x1 + button_width)
+        y2 = y1 + button_height
+        self.rotation_button_rect = (x1, y1, x2, y2)
+        cv2.rectangle(display, (x1, y1), (x2, y2), (24, 24, 24), -1)
+        cv2.rectangle(display, (x1, y1), (x2, y2), (175, 175, 175), 1)
+        cv2.putText(
+            display,
+            label,
+            (x1 + pad_x, y2 - pad_y - baseline),
+            cv2.FONT_HERSHEY_SIMPLEX,
+            0.46,
+            (235, 235, 235),
+            1,
+            cv2.LINE_AA,
+        )
 
     def _resize_for_window(self, frame):
         if self.window_width <= 0 or frame.shape[1] <= self.window_width:
@@ -1554,7 +1754,14 @@ def handle_sequential_connection(conn: socket.socket, output_dir: Path, args: ar
 def handle_live_connection(conn: socket.socket, output_dir: Path, args: argparse.Namespace) -> int:
     store = LatestFrameStore()
     stop_event = threading.Event()
-    viewer = TagViewer(args.window_width, args.decode_reduction, args.arcuno, args.profile)
+    viewer = TagViewer(
+        args.window_width,
+        args.decode_reduction,
+        args.arcuno,
+        args.profile,
+        args.settings,
+        not args.windowed,
+    )
 
     def reader_loop() -> None:
         count = 0
