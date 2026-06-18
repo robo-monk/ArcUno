@@ -1,5 +1,7 @@
 # Arcuno
 
+![Arcuno cover image](https://github.com/user-attachments/assets/9eff5495-660b-4047-a253-3f85ed6cc5e9)
+
 [Video Demo](https://youtu.be/wZA_OAv304Y)
 
 
