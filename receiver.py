@@ -33,6 +33,7 @@ from arcuno.graph import (
     derive_node_instance,
     pair_edge_tags,
     resolve_graph,
+    snap_calibration_tag_angle,
 )
 from arcuno.profile import (
     EdgeDefinition,
@@ -594,7 +595,17 @@ class ArcunoController:
         print(f"Node candidates: {candidates}")
         for tag_id in candidates:
             label = self._prompt_non_empty(f"Label for node tag {tag_id}: ")
-            self.profile.replace_node(NodeDefinition(tag_id=tag_id, label=label))
+            self.profile.replace_node(
+                NodeDefinition(
+                    tag_id=tag_id,
+                    label=label,
+                    reference_tag_angle_rad=snap_calibration_tag_angle(
+                        self.profile.calibration.registration_slot_zero_angle_rad,
+                        self.frozen_detections[tag_id].angle_rad,
+                    ),
+                    reference_slot_zero_angle_rad=self.profile.calibration.registration_slot_zero_angle_rad,
+                )
+            )
         self._save_profile()
         print("Node registration updated. Press n for edge registration or c to capture more nodes.")
 
@@ -798,7 +809,12 @@ class ArcunoController:
                     continue
                 candidate = derive_node_instance(
                     self.profile.calibration,
-                    NodeDefinition(tag_id=tag_id, label=f"id {tag_id}"),
+                    NodeDefinition(
+                        tag_id=tag_id,
+                        label=f"id {tag_id}",
+                        reference_tag_angle_rad=detection.angle_rad,
+                        reference_slot_zero_angle_rad=self.profile.calibration.registration_slot_zero_angle_rad,
+                    ),
                     detection,
                 )
                 self._draw_node(cv2, frame, source_size, candidate)
@@ -855,16 +871,13 @@ class ArcunoController:
             )
         center = self._frame_point(frame, source_size, result.node_center)
         cv2.circle(frame, center, 7, (0, 255, 0), -1, cv2.LINE_AA)
-        radius = self._frame_length(frame, source_size, result.calibration.connection_radius)
-        tolerance = self._frame_length(frame, source_size, result.calibration.radial_tolerance)
-        acceptance_radius = self._frame_length(frame, source_size, connection_acceptance_radius(result.calibration))
         overlay = frame.copy()
-        cv2.circle(overlay, center, max(1, acceptance_radius), (0, 255, 0), -1, cv2.LINE_AA)
+        self._draw_radius_circle(cv2, overlay, source_size, result.node_center, result.calibration.node_radius, (0, 255, 0), -1)
         cv2.addWeighted(overlay, 0.07, frame, 0.93, 0, frame)
-        cv2.circle(frame, center, max(1, acceptance_radius), (80, 255, 80), 1, cv2.LINE_AA)
-        cv2.circle(frame, center, max(1, radius), (0, 180, 0), 2, cv2.LINE_AA)
-        cv2.circle(frame, center, max(1, radius - tolerance), (0, 100, 0), 1, cv2.LINE_AA)
-        cv2.circle(frame, center, radius + tolerance, (0, 100, 0), 1, cv2.LINE_AA)
+        self._draw_radius_circle(cv2, frame, source_size, result.node_center, connection_acceptance_radius(result.calibration), (0, 180, 255), 1)
+        self._draw_radius_circle(cv2, frame, source_size, result.node_center, result.calibration.connection_radius - result.calibration.radial_tolerance, (0, 120, 255), 1)
+        self._draw_radius_circle(cv2, frame, source_size, result.node_center, result.calibration.connection_radius, (0, 220, 255), 1)
+        self._draw_radius_circle(cv2, frame, source_size, result.node_center, result.calibration.node_radius, (0, 180, 0), 2)
         central_detection = detections.get(result.roles.tag_c)
         if central_detection is not None:
             node = derive_calibration_node_instance(
@@ -960,7 +973,7 @@ class ArcunoController:
         central_detection: TagDetection,
     ) -> None:
         center = self._frame_point(frame, source_size, result.node_center)
-        axis_len = self._frame_length(frame, source_size, result.calibration.connection_radius * 0.88)
+        axis_len = self._frame_length(frame, source_size, result.calibration.node_radius * 0.88)
         left_axis = (math.cos(result.left_axis_angle_rad), math.sin(result.left_axis_angle_rad))
 
         self._draw_direction_arrow(cv2, frame, center, left_axis, axis_len, (255, 0, 255), "node left / slot 0")
@@ -1014,18 +1027,11 @@ class ArcunoController:
     def _draw_node(self, cv2, frame, source_size: tuple[int, int], node) -> None:
         center = self._frame_point(frame, source_size, node.center)
         if self.phase in ("debug", "nodes"):
-            connection_radius = self._frame_length(frame, source_size, self.profile.calibration.connection_radius)
             if self.phase == "debug":
-                acceptance_radius = self._frame_length(
-                    frame,
-                    source_size,
-                    connection_acceptance_radius(self.profile.calibration),
-                )
-                overlay = frame.copy()
-                cv2.circle(overlay, center, max(1, acceptance_radius), (0, 255, 0), -1, cv2.LINE_AA)
-                cv2.addWeighted(overlay, 0.08, frame, 0.92, 0, frame)
-                cv2.circle(frame, center, max(1, acceptance_radius), (80, 255, 80), 1, cv2.LINE_AA)
-            cv2.circle(frame, center, max(1, connection_radius), (0, 255, 0), 2, cv2.LINE_AA)
+                self._draw_radius_circle(cv2, frame, source_size, node.center, connection_acceptance_radius(self.profile.calibration), (0, 180, 255), 1)
+                self._draw_radius_circle(cv2, frame, source_size, node.center, self.profile.calibration.connection_radius - self.profile.calibration.radial_tolerance, (0, 120, 255), 1)
+                self._draw_radius_circle(cv2, frame, source_size, node.center, self.profile.calibration.connection_radius, (0, 220, 255), 1)
+            self._draw_radius_circle(cv2, frame, source_size, node.center, self.profile.calibration.node_radius, (0, 255, 0), 2)
         cv2.circle(frame, center, 8, (0, 255, 0), -1, cv2.LINE_AA)
         label_scale = 1.15 if self.phase == "debug" else 0.62
         label_thickness = 3 if self.phase == "debug" else 2
@@ -1162,7 +1168,8 @@ class ArcunoController:
             extra = f" x{match.candidate_count}" if match.candidate_count > 1 else ""
             return f"{prefix} -> {target} {distance_text}{extra}"
         if match.node_label:
-            return f"{prefix} {match.status} near {match.node_label} {distance_text}"
+            relation = "from" if match.status in ("too close", "too far") else "near"
+            return f"{prefix} {match.status} {relation} {match.node_label} {distance_text}"
         return f"{prefix} {match.status} {distance_text}"
 
     def _match_color(self, match, fallback: tuple[int, int, int]) -> tuple[int, int, int]:
@@ -1332,6 +1339,27 @@ class ArcunoController:
     def _frame_length(self, frame, source_size: tuple[int, int], value: float) -> int:
         return source_length_to_display_length(frame.shape, source_size, value, self.display_rotation_steps)
 
+    def _draw_radius_circle(
+        self,
+        cv2,
+        frame,
+        source_size: tuple[int, int],
+        center: tuple[float, float],
+        radius: float,
+        color: tuple[int, int, int],
+        thickness: int,
+    ) -> None:
+        if radius <= 0.0:
+            return
+        cv2.circle(
+            frame,
+            self._frame_point(frame, source_size, center),
+            max(1, self._frame_length(frame, source_size, radius)),
+            color,
+            thickness,
+            cv2.LINE_AA,
+        )
+
     def _phase_title(self) -> str:
         return {
             "calibration": "0 calibration",
@@ -1351,7 +1379,7 @@ class ArcunoController:
         if self.phase == "calibration_review":
             return "confirm when C tag is on the left side and circle/slot overlay matches"
         if self.phase == "nodes":
-            return "place nodes with tags on the left side; press c; label in terminal"
+            return "place nodes in calibration orientation; press c; label in terminal"
         if self.phase == "edges":
             return "place fully extended edges, press c; label/direction in terminal; n for debug"
         if self.phase == "debug":
@@ -1390,12 +1418,13 @@ class TagViewer:
         self.settings_path = settings_path
         self.settings = load_receiver_settings(settings_path)
         self.rotation_button_rect: tuple[int, int, int, int] | None = None
-        self.decode_flag = {
+        decode_flags = {
             1: cv2.IMREAD_COLOR,
             2: cv2.IMREAD_REDUCED_COLOR_2,
             4: cv2.IMREAD_REDUCED_COLOR_4,
             8: cv2.IMREAD_REDUCED_COLOR_8,
-        }[decode_reduction]
+        }
+        self.decode_flag = decode_flags[decode_reduction] | getattr(cv2, "IMREAD_IGNORE_ORIENTATION", 0)
         if hasattr(cv2, "setUseOptimized"):
             cv2.setUseOptimized(True)
         dictionary = cv2.aruco.getPredefinedDictionary(cv2.aruco.DICT_4X4_100)

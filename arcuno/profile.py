@@ -6,14 +6,13 @@ from pathlib import Path
 from typing import Any, Literal
 
 
-SCHEMA_VERSION = 1
+SCHEMA_VERSION = 2
 DICTIONARY_NAME = "DICT_4X4_100"
-ENDPOINT_ACCEPTANCE_EDGE_FRACTION = 0.20
 EdgeDirection = Literal["a_to_b", "b_to_a"]
 
 
 def endpoint_acceptance_margin(radial_tolerance: float, full_edge_tag_distance: float) -> float:
-    return max(radial_tolerance, full_edge_tag_distance * ENDPOINT_ACCEPTANCE_EDGE_FRACTION)
+    return radial_tolerance
 
 
 def default_endpoint_acceptance_radius(
@@ -30,6 +29,7 @@ class CalibrationProfile:
     node_tag_reference_angle_rad: float
     slot_zero_angle_rad: float
     slot_count: int
+    node_radius: float
     connection_radius: float
     radial_tolerance: float
     endpoint_acceptance_radius: float
@@ -41,12 +41,15 @@ class CalibrationProfile:
     dictionary_name: str = DICTIONARY_NAME
     measured_position_sigma: float = 0.0
     calibration_node_tag_id: int | None = None
+    registration_slot_zero_angle_rad: float = 0.0
 
 
 @dataclass(frozen=True)
 class NodeDefinition:
     tag_id: int
     label: str
+    reference_tag_angle_rad: float = 0.0
+    reference_slot_zero_angle_rad: float = 0.0
 
 
 @dataclass(frozen=True)
@@ -118,7 +121,7 @@ def profile_to_dict(profile: ArcunoProfile) -> dict[str, Any]:
 
 def profile_from_dict(raw: dict[str, Any]) -> ArcunoProfile:
     version = int(raw.get("schema_version", 0))
-    if version != SCHEMA_VERSION:
+    if version not in (1, SCHEMA_VERSION):
         raise ValueError(f"unsupported Arcuno profile schema_version {version}")
 
     calibration_raw = raw.get("calibration")
@@ -129,9 +132,10 @@ def profile_from_dict(raw: dict[str, Any]) -> ArcunoProfile:
         full_edge_tag_distance = float(calibration_raw["full_edge_tag_distance"])
         calibration = CalibrationProfile(
             node_tag_local_offset=_float_pair(calibration_raw["node_tag_local_offset"]),
-            node_tag_reference_angle_rad=float(calibration_raw.get("node_tag_reference_angle_rad", 0.0)),
-            slot_zero_angle_rad=float(calibration_raw["slot_zero_angle_rad"]),
+            node_tag_reference_angle_rad=_normalize_angle(float(calibration_raw.get("node_tag_reference_angle_rad", 0.0))),
+            slot_zero_angle_rad=_normalize_angle(float(calibration_raw["slot_zero_angle_rad"])),
             slot_count=int(calibration_raw["slot_count"]),
+            node_radius=float(calibration_raw.get("node_radius", connection_radius)),
             connection_radius=connection_radius,
             radial_tolerance=radial_tolerance,
             endpoint_acceptance_radius=float(
@@ -152,10 +156,31 @@ def profile_from_dict(raw: dict[str, Any]) -> ArcunoProfile:
             dictionary_name=str(calibration_raw.get("dictionary_name", DICTIONARY_NAME)),
             measured_position_sigma=float(calibration_raw.get("measured_position_sigma", 0.0)),
             calibration_node_tag_id=_optional_int(calibration_raw.get("calibration_node_tag_id")),
+            registration_slot_zero_angle_rad=_normalize_angle(
+                float(
+                    calibration_raw.get(
+                        "registration_slot_zero_angle_rad",
+                        float(calibration_raw.get("node_tag_reference_angle_rad", 0.0))
+                        + float(calibration_raw.get("slot_zero_angle_rad", 0.0)),
+                    )
+                )
+            ),
         )
 
     nodes = [
-        NodeDefinition(tag_id=int(item["tag_id"]), label=str(item["label"]))
+        NodeDefinition(
+            tag_id=int(item["tag_id"]),
+            label=str(item["label"]),
+            reference_tag_angle_rad=_normalize_angle(float(item.get("reference_tag_angle_rad", 0.0))),
+            reference_slot_zero_angle_rad=_normalize_angle(
+                float(
+                    item.get(
+                        "reference_slot_zero_angle_rad",
+                        0.0 if calibration is None else calibration.registration_slot_zero_angle_rad,
+                    )
+                )
+            ),
+        )
         for item in raw.get("nodes", [])
     ]
     edges = [
@@ -167,7 +192,7 @@ def profile_from_dict(raw: dict[str, Any]) -> ArcunoProfile:
         )
         for item in raw.get("edges", [])
     ]
-    return ArcunoProfile(calibration=calibration, nodes=nodes, edges=edges, schema_version=version)
+    return ArcunoProfile(calibration=calibration, nodes=nodes, edges=edges, schema_version=SCHEMA_VERSION)
 
 
 def _calibration_to_dict(calibration: CalibrationProfile | None) -> dict[str, Any] | None:
@@ -188,6 +213,10 @@ def _optional_int(value: Any) -> int | None:
     if value is None:
         return None
     return int(value)
+
+
+def _normalize_angle(value: float) -> float:
+    return value % 6.283185307179586
 
 
 def _edge_direction(value: Any) -> EdgeDirection:

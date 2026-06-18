@@ -15,6 +15,11 @@ from .profile import (
 
 
 Point = tuple[float, float]
+NODE_TAG_EFFECTIVE_AXIS_ANGLE_DEG = 75.0
+MIN_ENDPOINT_RADIAL_TOLERANCE = 40.56
+MIN_ENDPOINT_ACCEPTANCE_RADIUS = 300.0
+RADIAL_TOLERANCE_SIGMA_MULTIPLIER = 10.14
+ENDPOINT_ANGULAR_TOLERANCE_DEG = 30.42
 
 
 @dataclass(frozen=True)
@@ -224,16 +229,25 @@ def calibrate_from_samples(
 
     node_center = midpoint(b.center, d.center)
     left_axis_angle = angle_between(node_center, b.center)
+    left_axis = unit_from_angle(left_axis_angle)
     calibration_tag_angle = snap_calibration_tag_angle(left_axis_angle, c.angle_rad)
-    tag_offset = rotate(sub(node_center, c.center), -calibration_tag_angle)
+    node_tag_axis_distance = dot(sub(c.center, node_center), left_axis)
+    if node_tag_axis_distance <= 0.0:
+        raise ValueError("calibration tag C must sit between the node center and port 0")
+    node_radius = node_tag_axis_distance / node_tag_axis_fraction(10)
+    tag_offset = rotate(sub(node_center, c.center), -left_axis_angle)
     slot_zero_angle = normalize_angle(left_axis_angle - calibration_tag_angle)
     left_endpoint_radius = distance(node_center, b.center)
     right_endpoint_radius = distance(node_center, d.center)
     connection_radius = (left_endpoint_radius + right_endpoint_radius) / 2.0
     full_edge_tag_distance = (distance(a.center, b.center) + distance(d.center, e.center)) / 2.0
     sigma = measured_position_sigma(samples, roles.as_tuple())
-    radial_tolerance = max(16.0, 4.0 * sigma)
-    endpoint_acceptance_radius = max(left_endpoint_radius, right_endpoint_radius) + endpoint_acceptance_margin(
+    radial_tolerance = max(
+        MIN_ENDPOINT_RADIAL_TOLERANCE,
+        MIN_ENDPOINT_ACCEPTANCE_RADIUS - connection_radius,
+        RADIAL_TOLERANCE_SIGMA_MULTIPLIER * sigma,
+    )
+    endpoint_acceptance_radius = connection_radius + endpoint_acceptance_margin(
         radial_tolerance,
         full_edge_tag_distance,
     )
@@ -243,10 +257,11 @@ def calibrate_from_samples(
         node_tag_reference_angle_rad=calibration_tag_angle,
         slot_zero_angle_rad=slot_zero_angle,
         slot_count=10,
+        node_radius=node_radius,
         connection_radius=connection_radius,
         radial_tolerance=radial_tolerance,
         endpoint_acceptance_radius=endpoint_acceptance_radius,
-        angular_tolerance_rad=math.radians(12.0),
+        angular_tolerance_rad=math.radians(ENDPOINT_ANGULAR_TOLERANCE_DEG),
         full_edge_tag_distance=full_edge_tag_distance,
         edge_pairing_tolerance=max(24.0, full_edge_tag_distance * 0.12, 4.0 * sigma),
         source_width=int(source_width),
@@ -254,6 +269,7 @@ def calibrate_from_samples(
         dictionary_name=DICTIONARY_NAME,
         measured_position_sigma=sigma,
         calibration_node_tag_id=roles.tag_c,
+        registration_slot_zero_angle_rad=normalize_angle(left_axis_angle),
     )
     return CalibrationResult(
         calibration=calibration,
@@ -275,7 +291,12 @@ def derive_node_instance(
     definition: NodeDefinition,
     detection: TagDetection,
 ) -> NodeInstance:
-    return _derive_node_instance_with_angle(calibration, definition, detection, detection.angle_rad)
+    return _derive_node_instance_with_slot_zero(
+        calibration,
+        definition,
+        detection,
+        node_slot_zero_angle(definition, detection.angle_rad),
+    )
 
 
 def derive_calibration_node_instance(
@@ -283,28 +304,28 @@ def derive_calibration_node_instance(
     definition: NodeDefinition,
     detection: TagDetection,
 ) -> NodeInstance:
-    return _derive_node_instance_with_angle(
+    return _derive_node_instance_with_slot_zero(
         calibration,
         definition,
         detection,
-        calibration.node_tag_reference_angle_rad,
+        calibration.registration_slot_zero_angle_rad,
     )
 
 
-def _derive_node_instance_with_angle(
+def _derive_node_instance_with_slot_zero(
     calibration: CalibrationProfile,
     definition: NodeDefinition,
     detection: TagDetection,
-    tag_angle: float,
+    slot_zero_angle: float,
 ) -> NodeInstance:
-    center = add(detection.center, rotate(calibration.node_tag_local_offset, tag_angle))
+    center = add(detection.center, rotate(calibration.node_tag_local_offset, slot_zero_angle))
     step = (2.0 * math.pi) / calibration.slot_count
     slots = tuple(
         add(
             center,
             mul(
-                unit_from_angle(tag_angle + calibration.slot_zero_angle_rad + step * index),
-                calibration.connection_radius,
+                unit_from_angle(slot_zero_angle + step * index),
+                calibration.node_radius,
             ),
         )
         for index in range(calibration.slot_count)
@@ -313,7 +334,7 @@ def _derive_node_instance_with_angle(
         tag_id=definition.tag_id,
         label=definition.label,
         center=center,
-        angle_rad=tag_angle,
+        angle_rad=slot_zero_angle,
         slots=slots,
     )
 
@@ -365,27 +386,33 @@ def match_endpoint(
 ) -> EndpointMatch:
     candidates: list[EndpointMatch] = []
     acceptance_radius = connection_acceptance_radius(calibration)
-    nearest: tuple[NodeInstance, float] | None = None
+    nearest: EndpointMatch | None = None
 
     for node in nodes:
         radial_distance = distance(anchor, node.center)
-        if nearest is None or radial_distance < nearest[1]:
-            nearest = (node, radial_distance)
-        if radial_distance <= acceptance_radius:
+        radial_error = radial_distance - calibration.connection_radius
+        slot_index, angular_error = nearest_slot(anchor, node, calibration)
+        status = endpoint_status(radial_error, angular_error, calibration)
+        match = EndpointMatch(
+            status=status,
+            anchor=anchor,
+            node_tag_id=node.tag_id,
+            node_label=node.label,
+            slot_index=slot_index,
+            distance=radial_distance,
+            radial_error=radial_error,
+            angular_error_rad=angular_error,
+            acceptance_radius=acceptance_radius,
+        )
+        if nearest is None or endpoint_match_score(match) < endpoint_match_score(nearest):
+            nearest = match
+        if status == "connected":
             candidates.append(
-                EndpointMatch(
-                    status="connected",
-                    anchor=anchor,
-                    node_tag_id=node.tag_id,
-                    node_label=node.label,
-                    distance=radial_distance,
-                    radial_error=radial_distance - acceptance_radius,
-                    acceptance_radius=acceptance_radius,
-                )
+                match
             )
 
     if candidates:
-        best = min(candidates, key=lambda item: item.distance or 0.0)
+        best = min(candidates, key=endpoint_match_score)
         return EndpointMatch(
             status=best.status,
             anchor=best.anchor,
@@ -402,20 +429,21 @@ def match_endpoint(
     if nearest is None:
         return EndpointMatch(status="floating", anchor=anchor, acceptance_radius=acceptance_radius)
 
-    node, radial_distance = nearest
     return EndpointMatch(
-        status="floating",
-        anchor=anchor,
-        node_tag_id=node.tag_id,
-        node_label=node.label,
-        distance=radial_distance,
-        radial_error=radial_distance - acceptance_radius,
-        acceptance_radius=acceptance_radius,
+        status=nearest.status,
+        anchor=nearest.anchor,
+        node_tag_id=nearest.node_tag_id,
+        node_label=nearest.node_label,
+        slot_index=nearest.slot_index,
+        distance=nearest.distance,
+        radial_error=nearest.radial_error,
+        angular_error_rad=nearest.angular_error_rad,
+        acceptance_radius=nearest.acceptance_radius,
     )
 
 
 def connection_acceptance_radius(calibration: CalibrationProfile) -> float:
-    return calibration.endpoint_acceptance_radius
+    return calibration.connection_radius + calibration.radial_tolerance
 
 
 def resolve_graph(
@@ -489,12 +517,37 @@ def nearest_slot(
     calibration: CalibrationProfile,
 ) -> tuple[int, float]:
     angle = angle_between(node.center, anchor)
-    base = node.angle_rad + calibration.slot_zero_angle_rad
+    base = node.angle_rad
     step = (2.0 * math.pi) / calibration.slot_count
     raw_index = round(normalize_angle(angle - base) / step)
     index = raw_index % calibration.slot_count
     slot_angle = base + step * index
     return index, abs(shortest_angle_delta(angle, slot_angle))
+
+
+def endpoint_status(radial_error: float, angular_error_rad: float, calibration: CalibrationProfile) -> str:
+    if abs(radial_error) > calibration.radial_tolerance:
+        return "too close" if radial_error < 0.0 else "too far"
+    if angular_error_rad > calibration.angular_tolerance_rad:
+        return "wrong slot angle"
+    return "connected"
+
+
+def endpoint_match_score(match: EndpointMatch) -> float:
+    radial = abs(match.radial_error or 0.0)
+    angular = match.angular_error_rad or 0.0
+    return radial + angular * 1000.0
+
+
+def node_slot_zero_angle(definition: NodeDefinition, tag_angle_rad: float) -> float:
+    delta = shortest_angle_delta(tag_angle_rad, definition.reference_tag_angle_rad)
+    return normalize_angle(definition.reference_slot_zero_angle_rad + delta)
+
+
+def node_tag_axis_fraction(slot_count: int) -> float:
+    if slot_count != 10:
+        raise ValueError("node tag axis fraction is calibrated for 10-slot nodes")
+    return math.cos(math.radians(NODE_TAG_EFFECTIVE_AXIS_ANGLE_DEG))
 
 
 def snap_calibration_tag_angle(node_axis_angle_rad: float, tag_angle_rad: float) -> float:

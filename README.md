@@ -69,6 +69,19 @@ View rotation affects the camera image only; the HUD, controls, and graph labels
 stay upright. The setting is saved to `.arcuno_receiver_settings.json` by
 default and is reused across relaunches.
 
+## Calibration Geometry
+
+The calibration fixture is:
+
+```text
+---[A]-------[B]---( [C]    )---[D]------[E]---
+```
+
+`B` and `D` are edge endpoint tag centers connected to node ports 0 and 5. `C`
+is the node tag center on the port-0 side. The receiver derives the node radius
+from `C` with the empirically tuned `cos(75deg)` axis factor, and separately
+stores the expected edge endpoint tag radius from `B`/`D`.
+
 ## Tests
 
 ```bash
