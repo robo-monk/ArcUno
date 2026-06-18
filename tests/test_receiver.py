@@ -1,13 +1,15 @@
 from __future__ import annotations
 
+import json
 import math
 import tempfile
 import unittest
 from contextlib import redirect_stdout
 from io import StringIO
 from pathlib import Path
+from unittest.mock import patch
 
-from arcuno.graph import TagDetection, detection_from_corners
+from arcuno.graph import TagDetection, Triple, detection_from_corners, resolve_graph
 from arcuno.profile import (
     ArcunoProfile,
     CalibrationProfile,
@@ -15,7 +17,14 @@ from arcuno.profile import (
     NodeDefinition,
     save_profile,
 )
-from receiver import ArcunoController, source_length_to_display_length, source_point_to_display_point
+from receiver import (
+    ArcunoController,
+    JsonlTraceWriter,
+    arrangement_trace_payload,
+    semantic_triples_to_turtle,
+    source_length_to_display_length,
+    source_point_to_display_point,
+)
 
 
 def tag(tag_id: int, x: float, y: float, angle: float = 0.0, size: float = 10.0) -> TagDetection:
@@ -130,6 +139,90 @@ class ArcunoControllerPhaseTests(unittest.TestCase):
             source_point_to_display_point(display_shape, source_size, (1000, 800), 0, viewport),
             (149, 89),
         )
+
+    def test_semantic_triples_export_as_turtle(self) -> None:
+        ttl = semantic_triples_to_turtle(
+            (
+                Triple("Alice Smith", "likes & trusts", "Bob/Carol"),
+                Triple("M\u00fcnchen", "knows", "Zo\u00eb"),
+            )
+        )
+
+        self.assertEqual(
+            ttl,
+            "<Alice%20Smith> <likes%20%26%20trusts> <Bob%2FCarol> .\n"
+            "<M%C3%BCnchen> <knows> <Zo%C3%AB> .\n",
+        )
+
+    def test_export_action_prints_turtle_block(self) -> None:
+        controller = self._complete_controller()
+        controller.phase = "debug"
+        controller.current_debug_triples = (Triple("left", "likes", "right"),)
+
+        stdout = StringIO()
+        with redirect_stdout(stdout), patch("builtins.input", return_value=""):
+            controller.handle_action("export")
+
+        output = stdout.getvalue()
+        self.assertIn("SEMANTIC_TRIPLES_TTL_BEGIN", output)
+        self.assertIn("<left> <likes> <right> .", output)
+        self.assertIn("SEMANTIC_TRIPLES_TTL_END", output)
+        self.assertNotIn("SEMANTIC_TRIPLES_TEXT_BEGIN", output)
+        self.assertNotIn("https://", output)
+        self.assertNotIn('"source"', output)
+
+    def test_arrangement_trace_payload_records_geometry_and_connection_state(self) -> None:
+        detections = {
+            1: tag(1, 0, 0),
+            2: tag(2, 300, 0),
+            10: tag(10, 100, 0),
+            11: tag(11, 200, 0),
+        }
+        graph = resolve_graph(
+            calibration(),
+            [NodeDefinition(1, "left"), NodeDefinition(2, "right")],
+            [EdgeDefinition(10, 11, "likes", "a_to_b")],
+            detections,
+        )
+
+        payload = arrangement_trace_payload(
+            "preview",
+            42,
+            (1000, 800),
+            detections,
+            graph,
+            profile_revision=3,
+            display_rotation_steps=1,
+            display_viewport=(10, 20, 300, 200),
+        )
+
+        self.assertEqual(payload["frame"]["sequence"], 42)
+        self.assertEqual(payload["display"]["rotation_degrees"], 90)
+        self.assertEqual(payload["nodes"][0]["center"], [0.0, 0.0])
+        self.assertEqual(payload["edges"][0]["center"], [150.0, 0.0])
+        self.assertEqual(payload["edges"][0]["angle_rad"], 0.0)
+        self.assertEqual(payload["edges"][0]["status"], "connected")
+        self.assertEqual(payload["edges"][0]["endpoints"]["a"]["match"]["node_label"], "left")
+        self.assertEqual(payload["edges"][0]["endpoints"]["b"]["match"]["node_label"], "right")
+        self.assertEqual(payload["triples"], [{"source": "left", "predicate": "likes", "target": "right"}])
+
+    def test_jsonl_trace_writer_writes_one_record_per_line(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            path = Path(temp_dir) / "trace.jsonl"
+            writer = JsonlTraceWriter(path)
+            writer.write("run_started", {"value": 1}, flush=True)
+            writer.write("run_finished", flush=True)
+            writer.close()
+
+            lines = path.read_text(encoding="utf-8").splitlines()
+
+        self.assertEqual(len(lines), 2)
+        first = json.loads(lines[0])
+        second = json.loads(lines[1])
+        self.assertEqual(first["type"], "run_started")
+        self.assertEqual(first["schema_version"], 1)
+        self.assertEqual(first["value"], 1)
+        self.assertEqual(second["type"], "run_finished")
 
 
 if __name__ == "__main__":

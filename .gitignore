@@ -7,6 +7,9 @@ __pycache__/
 # Captured frames from the receiver (--save)
 captures/
 
+# Per-run arrangement traces from the receiver (--arcuno)
+arcuno_runs/
+
 # User-specific receiver display settings
 .arcuno_receiver_settings.json
 

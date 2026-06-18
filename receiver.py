@@ -19,13 +19,19 @@ import threading
 import time
 from collections import deque
 from dataclasses import dataclass
+from datetime import datetime, timezone
 from pathlib import Path
+from typing import Any
+from urllib.parse import quote
 
 from arcuno.graph import (
     CalibrationResult,
     CalibrationRoles,
     EdgePairCandidate,
+    EndpointMatch,
+    GraphState,
     TagDetection,
+    Triple,
     calibrate_from_samples,
     connection_acceptance_radius,
     detection_from_corners,
@@ -39,6 +45,7 @@ from arcuno.profile import (
     EdgeDefinition,
     NodeDefinition,
     load_profile,
+    profile_to_dict,
     save_profile,
 )
 
@@ -48,11 +55,15 @@ MAGIC = b"ARC1"
 DEFAULT_PORT = 27183
 WINDOW_NAME = "Arcuno Camera Link"
 DEFAULT_SETTINGS_PATH = Path(".arcuno_receiver_settings.json")
+DEFAULT_TRACE_DIR = Path("arcuno_runs")
 PREVIEW_VIDEO_OPACITY = 0.42
 DISPLAY_BACKGROUND_COLOR = (4, 4, 4)
 PREVIEW_EDGE_CONNECTED_COLOR = (36, 205, 255)
 PREVIEW_EDGE_INCOMPLETE_COLOR = (255, 150, 110)
 PREVIEW_EDGE_LABEL_COLOR = (245, 248, 255)
+TRACE_SCHEMA_VERSION = 1
+TRACE_MIN_SNAPSHOT_INTERVAL_S = 0.1
+TRACE_FLUSH_EVERY_LINES = 30
 
 DisplayViewport = tuple[int, int, int, int]
 
@@ -98,7 +109,33 @@ def parse_args() -> argparse.Namespace:
         default=DEFAULT_SETTINGS_PATH,
         help="Receiver display settings path",
     )
+    parser.add_argument(
+        "--trace-dir",
+        type=Path,
+        default=DEFAULT_TRACE_DIR,
+        help="Directory for per-run Arcuno arrangement JSONL traces",
+    )
+    parser.add_argument(
+        "--no-trace",
+        action="store_true",
+        help="Disable the default Arcuno arrangement JSONL trace",
+    )
     return parser.parse_args()
+
+
+def semantic_triples_to_turtle(triples: tuple[Triple, ...]) -> str:
+    lines: list[str] = []
+    for triple in triples:
+        lines.append(
+            f"{_turtle_iri(triple.source)} "
+            f"{_turtle_iri(triple.predicate)} "
+            f"{_turtle_iri(triple.target)} ."
+        )
+    return "\n".join(lines) + ("\n" if lines else "")
+
+
+def _turtle_iri(value: str) -> str:
+    return f"<{quote(value, safe='-._~')}>"
 
 
 @dataclass
@@ -247,6 +284,206 @@ def save_frame(output_dir: Path, sequence: int, sensor_ns: int, payload: bytes) 
     return final_path
 
 
+def make_trace_path(trace_dir: Path) -> Path:
+    stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+    stem = f"arcuno_run_{stamp}_{os.getpid()}"
+    for index in range(1000):
+        suffix = "" if index == 0 else f"_{index:03d}"
+        path = trace_dir / f"{stem}{suffix}.jsonl"
+        if not path.exists():
+            return path
+    raise RuntimeError(f"could not create a unique trace path in {trace_dir}")
+
+
+def utc_now_iso() -> str:
+    return datetime.now(timezone.utc).isoformat(timespec="milliseconds").replace("+00:00", "Z")
+
+
+class JsonlTraceWriter:
+    def __init__(self, path: Path) -> None:
+        self.path = path
+        self._started_at = time.monotonic()
+        self._closed = False
+        self._failed = False
+        self._lines_since_flush = 0
+        path.parent.mkdir(parents=True, exist_ok=True)
+        self._handle = path.open("w", encoding="utf-8", buffering=1)
+
+    def write(self, event_type: str, payload: dict[str, Any] | None = None, *, flush: bool = False) -> None:
+        if self._closed or self._failed:
+            return
+        record: dict[str, Any] = {
+            "schema_version": TRACE_SCHEMA_VERSION,
+            "type": event_type,
+            "wall_time": utc_now_iso(),
+            "elapsed_s": round(time.monotonic() - self._started_at, 3),
+        }
+        if payload is not None:
+            record.update(payload)
+        try:
+            self._handle.write(json.dumps(record, ensure_ascii=False, separators=(",", ":")) + "\n")
+            self._lines_since_flush += 1
+            if flush or self._lines_since_flush >= TRACE_FLUSH_EVERY_LINES:
+                self._handle.flush()
+                self._lines_since_flush = 0
+        except OSError as exc:
+            self._failed = True
+            print(f"Arcuno trace disabled after write failure: {exc}", file=sys.stderr)
+
+    def close(self) -> None:
+        if self._closed:
+            return
+        self._closed = True
+        try:
+            self._handle.flush()
+            self._handle.close()
+        except OSError as exc:
+            print(f"Could not close Arcuno trace {self.path}: {exc}", file=sys.stderr)
+
+
+def arrangement_trace_payload(
+    phase: str,
+    sequence: int,
+    source_size: tuple[int, int],
+    detections: dict[int, TagDetection],
+    graph: GraphState,
+    profile_revision: int,
+    display_rotation_steps: int,
+    display_viewport: DisplayViewport | None,
+) -> dict[str, Any]:
+    return {
+        "profile_revision": profile_revision,
+        "phase": phase,
+        "frame": {
+            "sequence": int(sequence),
+            "source_size": [int(source_size[0]), int(source_size[1])],
+        },
+        "display": {
+            "rotation_degrees": int((display_rotation_steps % 4) * 90),
+            "viewport": list(display_viewport) if display_viewport is not None else None,
+        },
+        "detections": [_tag_detection_payload(detection) for detection in sorted(detections.values(), key=lambda item: item.tag_id)],
+        "nodes": [_node_trace_payload(node) for node in graph.nodes],
+        "edges": [_edge_trace_payload(edge_state, detections) for edge_state in graph.edges],
+        "triples": [triple.as_dict() for triple in graph.triples],
+        "unknown_tag_ids": list(graph.unknown_tag_ids),
+    }
+
+
+def arrangement_trace_signature(payload: dict[str, Any]) -> str:
+    stable_payload = {
+        key: value
+        for key, value in payload.items()
+        if key not in ("frame", "display")
+    }
+    return json.dumps(stable_payload, sort_keys=True, separators=(",", ":"))
+
+
+def _tag_detection_payload(detection: TagDetection) -> dict[str, Any]:
+    return {
+        "tag_id": detection.tag_id,
+        "center": _point_payload(detection.center),
+        "angle_rad": _angle_payload(detection.angle_rad),
+        "angle_deg": _number_payload(math.degrees(detection.angle_rad), 3),
+        "corners": [_point_payload(point) for point in detection.corners],
+    }
+
+
+def _node_trace_payload(node) -> dict[str, Any]:
+    return {
+        "tag_id": node.tag_id,
+        "label": node.label,
+        "center": _point_payload(node.center),
+        "angle_rad": _angle_payload(node.angle_rad),
+        "angle_deg": _number_payload(math.degrees(node.angle_rad), 3),
+    }
+
+
+def _edge_trace_payload(edge_state, detections: dict[int, TagDetection]) -> dict[str, Any]:
+    edge = edge_state.edge
+    center = _edge_center(edge_state.anchor_a, edge_state.anchor_b)
+    angle = _edge_angle(edge_state.anchor_a, edge_state.anchor_b)
+    payload: dict[str, Any] = {
+        "tag_ids": [edge.tag_id_a, edge.tag_id_b],
+        "label": edge.label,
+        "direction": edge.direction,
+        "status": edge_state.status,
+        "center": _point_payload(center) if center is not None else None,
+        "angle_rad": _angle_payload(angle) if angle is not None else None,
+        "angle_deg": _number_payload(math.degrees(angle), 3) if angle is not None else None,
+        "endpoints": {
+            "a": _edge_endpoint_payload(edge.tag_id_a, edge_state.anchor_a, detections, edge_state.match_a),
+            "b": _edge_endpoint_payload(edge.tag_id_b, edge_state.anchor_b, detections, edge_state.match_b),
+        },
+    }
+    return payload
+
+
+def _edge_endpoint_payload(
+    tag_id: int,
+    anchor: tuple[float, float] | None,
+    detections: dict[int, TagDetection],
+    match: EndpointMatch | None,
+) -> dict[str, Any]:
+    detection = detections.get(tag_id)
+    return {
+        "tag_id": tag_id,
+        "anchor": _point_payload(anchor) if anchor is not None else None,
+        "tag_angle_rad": _angle_payload(detection.angle_rad) if detection is not None else None,
+        "tag_angle_deg": _number_payload(math.degrees(detection.angle_rad), 3) if detection is not None else None,
+        "match": _endpoint_match_payload(match),
+    }
+
+
+def _endpoint_match_payload(match: EndpointMatch | None) -> dict[str, Any] | None:
+    if match is None:
+        return None
+    return {
+        "status": match.status,
+        "anchor": _point_payload(match.anchor),
+        "node_tag_id": match.node_tag_id,
+        "node_label": match.node_label,
+        "slot_index": match.slot_index,
+        "distance": _number_payload(match.distance),
+        "radial_error": _number_payload(match.radial_error),
+        "angular_error_rad": _angle_payload(match.angular_error_rad),
+        "acceptance_radius": _number_payload(match.acceptance_radius),
+        "candidate_count": match.candidate_count,
+    }
+
+
+def _edge_center(
+    anchor_a: tuple[float, float] | None,
+    anchor_b: tuple[float, float] | None,
+) -> tuple[float, float] | None:
+    if anchor_a is None:
+        return anchor_b
+    if anchor_b is None:
+        return anchor_a
+    return ((anchor_a[0] + anchor_b[0]) / 2.0, (anchor_a[1] + anchor_b[1]) / 2.0)
+
+
+def _edge_angle(
+    anchor_a: tuple[float, float] | None,
+    anchor_b: tuple[float, float] | None,
+) -> float | None:
+    if anchor_a is None or anchor_b is None:
+        return None
+    return math.atan2(anchor_b[1] - anchor_a[1], anchor_b[0] - anchor_a[0])
+
+
+def _point_payload(point: tuple[float, float]) -> list[float]:
+    return [_number_payload(point[0]), _number_payload(point[1])]
+
+
+def _angle_payload(value: float | None) -> float | None:
+    return None if value is None else _number_payload(value, 6)
+
+
+def _number_payload(value: float | None, digits: int = 1) -> float | None:
+    return None if value is None else round(float(value), digits)
+
+
 def format_stats(window: deque[tuple[float, int]]) -> tuple[float, float]:
     if len(window) < 2:
         return 0.0, 0.0
@@ -313,9 +550,11 @@ class ArcunoButton:
 
 
 class ArcunoController:
-    def __init__(self, profile_path: Path) -> None:
+    def __init__(self, profile_path: Path, trace_writer: JsonlTraceWriter | None = None) -> None:
         self.profile_path = profile_path
         self.profile = load_profile(profile_path)
+        self.trace_writer = trace_writer
+        self.profile_revision = 0
         self.phase = self._initial_phase()
         self.buttons: list[ArcunoButton] = []
         self.pending_actions: deque[str] = deque()
@@ -334,7 +573,19 @@ class ArcunoController:
         self.current_debug_triples = ()
         self.display_rotation_steps = 0
         self.display_viewport: DisplayViewport | None = None
+        self.last_trace_signature = ""
+        self.last_trace_snapshot_at = 0.0
         print(f"Arcuno profile: {self.profile_path.resolve()}")
+        self._trace_event(
+            "controller_started",
+            {
+                "phase": self.phase,
+                "profile_path": str(self.profile_path.resolve()),
+                "profile_revision": self.profile_revision,
+                "profile": profile_to_dict(self.profile),
+            },
+            flush=True,
+        )
 
     def _initial_phase(self) -> str:
         if self.profile.calibration is None:
@@ -416,6 +667,28 @@ class ArcunoController:
             self.handle_action(self.pending_actions.popleft())
 
     def handle_action(self, action: str) -> None:
+        phase_before = self.phase
+        self._trace_event(
+            "action",
+            {
+                "action": action,
+                "phase_before": phase_before,
+                "profile_revision": self.profile_revision,
+            },
+        )
+        self._handle_action(action)
+        if self.phase != phase_before:
+            self._trace_event(
+                "phase_changed",
+                {
+                    "phase_before": phase_before,
+                    "phase": self.phase,
+                    "profile_revision": self.profile_revision,
+                },
+                flush=True,
+            )
+
+    def _handle_action(self, action: str) -> None:
         if action == "capture":
             if self.phase == "calibration":
                 self._start_calibration_capture()
@@ -499,7 +772,7 @@ class ArcunoController:
                 dst=frame,
             )
         self._draw_detected_tags(cv2, np, frame, detections, source_size)
-        self._draw_phase_geometry(cv2, frame, detections, source_size)
+        self._draw_phase_geometry(cv2, frame, detections, source_size, sequence)
         if self.phase == "preview":
             return []
         ids = sorted(detections)
@@ -760,18 +1033,12 @@ class ArcunoController:
             print("Label cannot be empty.")
 
     def _export_semantic_triples(self) -> None:
-        triples = [triple.as_dict() for triple in self.current_debug_triples]
         print()
-        print("SEMANTIC_TRIPLES_BEGIN")
-        print(json.dumps(triples, indent=2, sort_keys=True))
-        print("SEMANTIC_TRIPLES_END")
-
-        print("SEMANTIC_TRIPLES_TEXT_BEGIN")
-        for triple in self.current_debug_triples:
-            print(f"{triple.source} {triple.predicate} {triple.target}")
-        print("SEMANTIC_TRIPLES_TEXT_END")
-        input("Press Enter after copying the semantic triples to acknowledge export.")
-        print("Semantic triples export acknowledged.")
+        print("SEMANTIC_TRIPLES_TTL_BEGIN")
+        print(semantic_triples_to_turtle(self.current_debug_triples), end="")
+        print("SEMANTIC_TRIPLES_TTL_END")
+        input("Press Enter after copying the Turtle export to acknowledge export.")
+        print("Turtle export acknowledged.")
 
     def _redo_phase(self) -> None:
         self._clear_freeze()
@@ -820,7 +1087,50 @@ class ArcunoController:
 
     def _save_profile(self) -> None:
         save_profile(self.profile_path, self.profile)
+        self.profile_revision += 1
+        self._trace_event(
+            "profile_saved",
+            {
+                "profile_path": str(self.profile_path.resolve()),
+                "profile_revision": self.profile_revision,
+                "profile": profile_to_dict(self.profile),
+            },
+            flush=True,
+        )
         print(f"Saved Arcuno profile to {self.profile_path.resolve()}")
+
+    def _trace_event(self, event_type: str, payload: dict[str, Any], *, flush: bool = False) -> None:
+        if self.trace_writer is not None:
+            self.trace_writer.write(event_type, payload, flush=flush)
+
+    def _trace_arrangement(
+        self,
+        sequence: int,
+        source_size: tuple[int, int],
+        detections: dict[int, TagDetection],
+        graph: GraphState,
+    ) -> None:
+        if self.trace_writer is None:
+            return
+        payload = arrangement_trace_payload(
+            self.phase,
+            sequence,
+            source_size,
+            detections,
+            graph,
+            self.profile_revision,
+            self.display_rotation_steps,
+            self.display_viewport,
+        )
+        signature = arrangement_trace_signature(payload)
+        if signature == self.last_trace_signature:
+            return
+        now = time.monotonic()
+        if self.last_trace_snapshot_at and now - self.last_trace_snapshot_at < TRACE_MIN_SNAPSHOT_INTERVAL_S:
+            return
+        self.last_trace_signature = signature
+        self.last_trace_snapshot_at = now
+        self._trace_event("arrangement", payload)
 
     def _draw_detected_tags(
         self,
@@ -851,6 +1161,7 @@ class ArcunoController:
         frame,
         detections: dict[int, TagDetection],
         source_size: tuple[int, int],
+        sequence: int,
     ) -> None:
         if self.phase in ("calibration", "calibration_collecting"):
             self._draw_calibration_setup_guide(cv2, frame)
@@ -904,6 +1215,8 @@ class ArcunoController:
 
         for edge_state in graph.edges:
             self._draw_edge_state(cv2, frame, source_size, edge_state, node_by_id)
+
+        self._trace_arrangement(sequence, source_size, detections, graph)
 
         if self.phase == "debug":
             self.current_debug_triples = graph.triples
@@ -1528,6 +1841,7 @@ class TagViewer:
         profile_path: Path,
         settings_path: Path,
         fullscreen: bool,
+        trace_writer: JsonlTraceWriter | None = None,
     ) -> None:
         import cv2
         import numpy as np
@@ -1538,6 +1852,7 @@ class TagViewer:
         self.decode_reduction = decode_reduction
         self.settings_path = settings_path
         self.settings = load_receiver_settings(settings_path)
+        self.trace_writer = trace_writer
         self.rotation_button_rect: tuple[int, int, int, int] | None = None
         self.camera_viewport: DisplayViewport | None = None
         self.fullscreen = fullscreen
@@ -1554,7 +1869,7 @@ class TagViewer:
         dictionary = cv2.aruco.getPredefinedDictionary(cv2.aruco.DICT_4X4_100)
         parameters = cv2.aruco.DetectorParameters()
         self.detector = cv2.aruco.ArucoDetector(dictionary, parameters)
-        self.arcuno = ArcunoController(profile_path) if arcuno else None
+        self.arcuno = ArcunoController(profile_path, trace_writer) if arcuno else None
         cv2.namedWindow(WINDOW_NAME, cv2.WINDOW_NORMAL)
         if fullscreen:
             cv2.setWindowProperty(WINDOW_NAME, cv2.WND_PROP_FULLSCREEN, cv2.WINDOW_FULLSCREEN)
@@ -1692,6 +2007,15 @@ class TagViewer:
     def _rotate_display_clockwise(self) -> None:
         self.settings.display_rotation_steps = (self.settings.display_rotation_steps + 1) % 4
         save_receiver_settings(self.settings_path, self.settings)
+        if self.trace_writer is not None:
+            self.trace_writer.write(
+                "display_rotated",
+                {
+                    "display_rotation_degrees": self.settings.display_rotation_steps * 90,
+                    "settings_path": str(self.settings_path.resolve()),
+                },
+                flush=True,
+            )
         print(f"Display rotation: {self.settings.display_rotation_steps * 90} degrees")
 
     def _prepare_camera_display(self, frame):
@@ -1971,7 +2295,12 @@ def handle_sequential_connection(conn: socket.socket, output_dir: Path, args: ar
             return count
 
 
-def handle_live_connection(conn: socket.socket, output_dir: Path, args: argparse.Namespace) -> int:
+def handle_live_connection(
+    conn: socket.socket,
+    output_dir: Path,
+    args: argparse.Namespace,
+    trace_writer: JsonlTraceWriter | None,
+) -> int:
     store = LatestFrameStore()
     stop_event = threading.Event()
     viewer = TagViewer(
@@ -1981,6 +2310,7 @@ def handle_live_connection(conn: socket.socket, output_dir: Path, args: argparse
         args.profile,
         args.settings,
         not args.windowed,
+        trace_writer,
     )
 
     def reader_loop() -> None:
@@ -2058,15 +2388,21 @@ def handle_live_connection(conn: socket.socket, output_dir: Path, args: argparse
         viewer.close()
 
 
-def handle_connection(conn: socket.socket, output_dir: Path, args: argparse.Namespace) -> int:
+def handle_connection(
+    conn: socket.socket,
+    output_dir: Path,
+    args: argparse.Namespace,
+    trace_writer: JsonlTraceWriter | None,
+) -> int:
     if args.no_window:
         return handle_sequential_connection(conn, output_dir, args)
-    return handle_live_connection(conn, output_dir, args)
+    return handle_live_connection(conn, output_dir, args, trace_writer)
 
 
 def main() -> int:
     args = parse_args()
     output_dir = Path(args.dir)
+    trace_writer: JsonlTraceWriter | None = None
 
     if args.arcuno and args.no_window:
         raise SystemExit("--arcuno requires the OpenCV window; remove --no-window")
@@ -2083,32 +2419,58 @@ def main() -> int:
     if not args.no_adb_reverse:
         configure_adb_reverse(args.port)
 
-    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as server:
-        server.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-        server.bind((args.bind, args.port))
-        server.listen(1)
-        print(f"listening on {args.bind}:{args.port}")
-        if args.save:
-            print(f"saving JPEGs to {output_dir.resolve()}")
+    if args.arcuno and not args.no_trace:
+        try:
+            trace_path = make_trace_path(args.trace_dir)
+            trace_writer = JsonlTraceWriter(trace_path)
+            trace_writer.write(
+                "run_started",
+                {
+                    "argv": sys.argv,
+                    "profile_path": str(args.profile.resolve()),
+                    "settings_path": str(args.settings.resolve()),
+                    "trace_path": str(trace_path.resolve()),
+                    "decode_reduction": args.decode_reduction,
+                    "window_width": args.window_width,
+                    "windowed": args.windowed,
+                },
+                flush=True,
+            )
+            print(f"Arcuno trace: {trace_path.resolve()}")
+        except (OSError, RuntimeError) as exc:
+            print(f"Could not create Arcuno trace in {args.trace_dir}: {exc}", file=sys.stderr)
 
-        total = 0
-        while True:
-            conn, address = server.accept()
-            with conn:
-                conn.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
-                print(f"connected from {address[0]}:{address[1]}")
-                try:
-                    total += handle_connection(conn, output_dir, args)
-                except EOFError:
-                    print("connection closed; waiting for reconnect")
-                except KeyboardInterrupt:
-                    raise
-                except Exception as exc:
-                    print(f"connection error: {exc}", file=sys.stderr)
-                    print("waiting for reconnect")
+    try:
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as server:
+            server.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            server.bind((args.bind, args.port))
+            server.listen(1)
+            print(f"listening on {args.bind}:{args.port}")
+            if args.save:
+                print(f"saving JPEGs to {output_dir.resolve()}")
 
-            if args.max_frames and total >= args.max_frames:
-                return 0
+            total = 0
+            while True:
+                conn, address = server.accept()
+                with conn:
+                    conn.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+                    print(f"connected from {address[0]}:{address[1]}")
+                    try:
+                        total += handle_connection(conn, output_dir, args, trace_writer)
+                    except EOFError:
+                        print("connection closed; waiting for reconnect")
+                    except KeyboardInterrupt:
+                        raise
+                    except Exception as exc:
+                        print(f"connection error: {exc}", file=sys.stderr)
+                        print("waiting for reconnect")
+
+                if args.max_frames and total >= args.max_frames:
+                    return 0
+    finally:
+        if trace_writer is not None:
+            trace_writer.write("run_finished", flush=True)
+            trace_writer.close()
 
 
 def cli() -> None:

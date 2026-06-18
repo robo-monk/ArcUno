@@ -1,5 +1,9 @@
 # Arcuno
 
+![Arcuno demo](docs/cover.png)
+
+[Video Demo](https://youtu.be/wZA_OAv304Y)
+
 Reconstruct directed labelled graphs from physical ArUco-tagged tiles, captured
 live from an Android phone over USB.
 
@@ -7,7 +11,12 @@ live from an Android phone over USB.
 
 Place 3D-printed node and edge tiles on a desk, point a phone camera at them,
 and the host renders the inferred topology in real time. Triples can be exported
-as JSON for downstream use.
+as Turtle (`.ttl`) for downstream use.
+
+Arcuno runs write a per-run JSONL arrangement trace by default. The trace stores
+structured geometry and graph state only: marker, node, and edge positions /
+rotations, endpoint connection state, triples, profile changes, and operator
+actions. It does not store camera images.
 
 ## Pipeline
 
@@ -51,7 +60,7 @@ uv sync
 
 The OpenCV window starts fullscreen by default. In the window: `c` capture, `y`
 confirm, `n` next / manual ids, `b` back, `r` redo phase, `s` save, `e` export
-triples, `Shift+M` toggle preview/debug mode, `Shift+R` rotate the view by 90
+Turtle triples, `Shift+M` toggle preview/debug mode, `Shift+R` rotate the view by 90
 degrees, `q` / Esc quit.
 
 After edge registration, `n` enters preview mode. Preview desaturates and fades
@@ -64,6 +73,8 @@ overlays, and terminal graph diagnostics.
 | flag | effect |
 | --- | --- |
 | `--save --dir captures` | persist every received JPEG (off by default) |
+| `--trace-dir arcuno_runs` | write per-run arrangement JSONL traces here (on by default with `--arcuno`) |
+| `--no-trace` | disable arrangement JSONL traces |
 | `--no-window` | headless mode; disables OpenCV display and `--arcuno` |
 | `--windowed` | use a normal OpenCV window instead of fullscreen |
 | `--decode-reduction {1,2,4,8}` | speed up live display (2 is the default) |
