@@ -1064,15 +1064,16 @@ class ArcunoController:
     def _draw_node(self, cv2, frame, source_size: tuple[int, int], node) -> None:
         center = self._frame_point(frame, source_size, node.center)
         if self.phase == "preview":
-            color = (80, 210, 130)
-            self._draw_radius_circle(cv2, frame, source_size, node.center, self.profile.calibration.node_radius, color, 1)
+            label_color = (160, 255, 190)
+            ring_color = (34, 118, 72)
+            self._draw_radius_circle(cv2, frame, source_size, node.center, self.profile.calibration.node_radius, ring_color, 1)
             self._draw_text(
                 cv2,
                 frame,
                 node.label,
-                (center[0] + 10, center[1] - 10),
-                color,
-                scale=0.52,
+                (center[0] + 8, center[1] + 6),
+                label_color,
+                scale=0.54,
                 thickness=1,
             )
             return

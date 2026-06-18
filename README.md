@@ -55,9 +55,9 @@ triples, `Shift+M` toggle preview/debug mode, `Shift+R` rotate the view by 90
 degrees, `q` / Esc quit.
 
 After edge registration, `n` enters preview mode. Preview desaturates and fades
-the camera feed, then shows only the live graph overlay: subtle node outlines,
-node labels, and edges. Debug mode restores the HUD, diagnostic overlays, and
-terminal graph diagnostics.
+the camera feed, then shows only the live graph overlay: subtle node rings,
+brighter in-node labels, and edges. Debug mode restores the HUD, diagnostic
+overlays, and terminal graph diagnostics.
 
 ## Useful flags
 
