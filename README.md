@@ -1,6 +1,6 @@
 # Arcuno
 
-![Arcuno cover image](https://github.com/user-attachments/assets/9eff5495-660b-4047-a253-3f85ed6cc5e9)
+![Arcuno cover image](https://github.com/user-attachments/assets/dfe7b44a-a2db-41a4-b295-2504a1e078ae)
 
 [Video Demo](https://youtu.be/wZA_OAv304Y)
 
