@@ -71,9 +71,10 @@ overlays, and terminal graph diagnostics.
 | `--settings path.json` | use a non-default receiver display settings file |
 | `--max-frames N` | stop after N frames |
 
-View rotation affects the camera image only; the HUD, controls, and graph labels
-stay upright. The setting is saved to `.arcuno_receiver_settings.json` by
-default and is reused across relaunches.
+The camera image is centered on a dark canvas when the window aspect ratio does
+not match the camera. View rotation affects the camera image only; the HUD,
+controls, and graph labels stay upright. The setting is saved to
+`.arcuno_receiver_settings.json` by default and is reused across relaunches.
 
 ## Calibration Geometry
 

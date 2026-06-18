@@ -15,7 +15,7 @@ from arcuno.profile import (
     NodeDefinition,
     save_profile,
 )
-from receiver import ArcunoController
+from receiver import ArcunoController, source_length_to_display_length, source_point_to_display_point
 
 
 def tag(tag_id: int, x: float, y: float, angle: float = 0.0, size: float = 10.0) -> TagDetection:
@@ -112,6 +112,24 @@ class ArcunoControllerPhaseTests(unittest.TestCase):
         self.assertEqual(controller.phase, "calibration_review")
         self.assertIsNone(controller.calibration_review)
         self.assertEqual(controller._button_actions()[0], ("next", "Manual n"))
+
+    def test_source_mapping_respects_centered_camera_viewport(self) -> None:
+        display_shape = (100, 200, 3)
+        source_size = (1000, 800)
+        viewport = (50, 10, 100, 80)
+
+        self.assertEqual(
+            source_point_to_display_point(display_shape, source_size, (500, 400), 0, viewport),
+            (100, 50),
+        )
+        self.assertEqual(
+            source_length_to_display_length(display_shape, source_size, 100, 0, viewport),
+            10,
+        )
+        self.assertEqual(
+            source_point_to_display_point(display_shape, source_size, (1000, 800), 0, viewport),
+            (149, 89),
+        )
 
 
 if __name__ == "__main__":

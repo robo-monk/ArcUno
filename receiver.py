@@ -49,6 +49,12 @@ DEFAULT_PORT = 27183
 WINDOW_NAME = "Arcuno Camera Link"
 DEFAULT_SETTINGS_PATH = Path(".arcuno_receiver_settings.json")
 PREVIEW_VIDEO_OPACITY = 0.42
+DISPLAY_BACKGROUND_COLOR = (4, 4, 4)
+PREVIEW_EDGE_CONNECTED_COLOR = (36, 205, 255)
+PREVIEW_EDGE_INCOMPLETE_COLOR = (255, 150, 110)
+PREVIEW_EDGE_LABEL_COLOR = (245, 248, 255)
+
+DisplayViewport = tuple[int, int, int, int]
 
 
 def parse_args() -> argparse.Namespace:
@@ -144,12 +150,17 @@ def source_point_to_display_point(
     source_size: tuple[int, int],
     point: tuple[float, float],
     rotation_steps: int,
+    viewport: DisplayViewport | None = None,
 ) -> tuple[int, int]:
     source_width, source_height = source_size
     if source_width <= 0 or source_height <= 0:
         return (int(round(point[0])), int(round(point[1])))
 
-    unrotated_width, unrotated_height = unrotated_display_size(display_shape, rotation_steps)
+    viewport_x, viewport_y, viewport_width, viewport_height = display_viewport(display_shape, viewport)
+    unrotated_width, unrotated_height = unrotated_display_size(
+        (viewport_height, viewport_width),
+        rotation_steps,
+    )
     x = point[0] * unrotated_width / float(source_width)
     y = point[1] * unrotated_height / float(source_height)
     steps = rotation_steps % 4
@@ -160,10 +171,11 @@ def source_point_to_display_point(
     elif steps == 3:
         x, y = y, unrotated_width - x
 
-    height, width = display_shape[:2]
+    x += viewport_x
+    y += viewport_y
     return (
-        max(0, min(width - 1, int(round(x)))),
-        max(0, min(height - 1, int(round(y)))),
+        max(viewport_x, min(viewport_x + viewport_width - 1, int(round(x)))),
+        max(viewport_y, min(viewport_y + viewport_height - 1, int(round(y)))),
     )
 
 
@@ -172,13 +184,33 @@ def source_length_to_display_length(
     source_size: tuple[int, int],
     value: float,
     rotation_steps: int,
+    viewport: DisplayViewport | None = None,
 ) -> int:
     source_width, source_height = source_size
     if source_width <= 0 or source_height <= 0:
         return int(round(value))
-    unrotated_width, unrotated_height = unrotated_display_size(display_shape, rotation_steps)
+    _viewport_x, _viewport_y, viewport_width, viewport_height = display_viewport(display_shape, viewport)
+    unrotated_width, unrotated_height = unrotated_display_size(
+        (viewport_height, viewport_width),
+        rotation_steps,
+    )
     scale = ((unrotated_width / float(source_width)) + (unrotated_height / float(source_height))) / 2.0
     return int(round(value * scale))
+
+
+def display_viewport(
+    display_shape: tuple[int, ...],
+    viewport: DisplayViewport | None,
+) -> DisplayViewport:
+    height, width = display_shape[:2]
+    if viewport is None:
+        return (0, 0, width, height)
+    x, y, viewport_width, viewport_height = viewport
+    x = max(0, min(width - 1, x))
+    y = max(0, min(height - 1, y))
+    viewport_width = max(1, min(width - x, viewport_width))
+    viewport_height = max(1, min(height - y, viewport_height))
+    return (x, y, viewport_width, viewport_height)
 
 
 def configure_adb_reverse(port: int) -> None:
@@ -301,6 +333,7 @@ class ArcunoController:
         self.last_edge_debug_json = ""
         self.current_debug_triples = ()
         self.display_rotation_steps = 0
+        self.display_viewport: DisplayViewport | None = None
         print(f"Arcuno profile: {self.profile_path.resolve()}")
 
     def _initial_phase(self) -> str:
@@ -347,6 +380,9 @@ class ArcunoController:
 
     def set_display_rotation(self, steps: int) -> None:
         self.display_rotation_steps = steps % 4
+
+    def set_display_viewport(self, viewport: DisplayViewport | None) -> None:
+        self.display_viewport = viewport
 
     def handle_key(self, key: int) -> None:
         if key in (255, -1):
@@ -1133,7 +1169,7 @@ class ArcunoController:
         point_a = self._frame_point(frame, source_size, edge_state.anchor_a)
         point_b = self._frame_point(frame, source_size, edge_state.anchor_b)
         if preview_mode:
-            color = (80, 210, 210) if edge_state.status == "connected" else (70, 125, 190)
+            color = PREVIEW_EDGE_CONNECTED_COLOR if edge_state.status == "connected" else PREVIEW_EDGE_INCOMPLETE_COLOR
             thickness = 2
         else:
             color = (0, 255, 255) if edge_state.status == "connected" else (0, 90, 255)
@@ -1187,7 +1223,15 @@ class ArcunoController:
                 (16, 24),
             )
         if preview_mode:
-            self._draw_text(cv2, frame, edge_state.edge.label, (label_position[0] + 8, label_position[1] - 8), color, scale=0.52, thickness=1)
+            self._draw_text(
+                cv2,
+                frame,
+                edge_state.edge.label,
+                (label_position[0] + 8, label_position[1] - 8),
+                PREVIEW_EDGE_LABEL_COLOR,
+                scale=0.56,
+                thickness=1,
+            )
         else:
             self._draw_label_box(
                 cv2,
@@ -1396,10 +1440,22 @@ class ArcunoController:
         cv2.putText(frame, text, origin, cv2.FONT_HERSHEY_SIMPLEX, scale, color, thickness, cv2.LINE_AA)
 
     def _frame_point(self, frame, source_size: tuple[int, int], point: tuple[float, float]) -> tuple[int, int]:
-        return source_point_to_display_point(frame.shape, source_size, point, self.display_rotation_steps)
+        return source_point_to_display_point(
+            frame.shape,
+            source_size,
+            point,
+            self.display_rotation_steps,
+            self.display_viewport,
+        )
 
     def _frame_length(self, frame, source_size: tuple[int, int], value: float) -> int:
-        return source_length_to_display_length(frame.shape, source_size, value, self.display_rotation_steps)
+        return source_length_to_display_length(
+            frame.shape,
+            source_size,
+            value,
+            self.display_rotation_steps,
+            self.display_viewport,
+        )
 
     def _draw_radius_circle(
         self,
@@ -1483,6 +1539,9 @@ class TagViewer:
         self.settings_path = settings_path
         self.settings = load_receiver_settings(settings_path)
         self.rotation_button_rect: tuple[int, int, int, int] | None = None
+        self.camera_viewport: DisplayViewport | None = None
+        self.fullscreen = fullscreen
+        self.fullscreen_canvas_size = self._detect_fullscreen_canvas_size() if fullscreen else None
         decode_flags = {
             1: cv2.IMREAD_COLOR,
             2: cv2.IMREAD_REDUCED_COLOR_2,
@@ -1552,6 +1611,7 @@ class TagViewer:
         )
         display = self._prepare_camera_display(render_frame)
         self.arcuno.set_display_rotation(self.settings.display_rotation_steps)
+        self.arcuno.set_display_viewport(self.camera_viewport)
         hud_lines = self.arcuno.draw(
             cv2,
             np,
@@ -1635,8 +1695,11 @@ class TagViewer:
         print(f"Display rotation: {self.settings.display_rotation_steps * 90} degrees")
 
     def _prepare_camera_display(self, frame):
-        display = self._resize_for_window(frame)
-        return self._rotate_for_display(display)
+        camera = self._rotate_for_display(frame)
+        target_width, target_height = self._target_display_size(camera)
+        display, viewport = self._center_on_dark_canvas(camera, target_width, target_height)
+        self.camera_viewport = viewport
+        return display
 
     def _draw_detected_markers(
         self,
@@ -1660,6 +1723,7 @@ class TagViewer:
                     source_size,
                     (float(point[0]) * scale_x, float(point[1]) * scale_y),
                     self.settings.display_rotation_steps,
+                    self.camera_viewport,
                 )
                 for point in points
             ]
@@ -1705,6 +1769,71 @@ class TagViewer:
             return self.cv2.rotate(frame, self.cv2.ROTATE_90_COUNTERCLOCKWISE)
         return frame
 
+    def _target_display_size(self, camera) -> tuple[int, int]:
+        if self.fullscreen_canvas_size is not None:
+            return self.fullscreen_canvas_size
+
+        if hasattr(self.cv2, "getWindowImageRect"):
+            try:
+                _x, _y, width, height = self.cv2.getWindowImageRect(WINDOW_NAME)
+            except self.cv2.error:
+                width = 0
+                height = 0
+            if width >= 64 and height >= 64:
+                return (int(width), int(height))
+
+        camera_height, camera_width = camera.shape[:2]
+        if self.window_width <= 0 or camera_width <= self.window_width:
+            return (camera_width, camera_height)
+        scale = self.window_width / float(camera_width)
+        return (self.window_width, max(1, int(round(camera_height * scale))))
+
+    def _center_on_dark_canvas(
+        self,
+        camera,
+        target_width: int,
+        target_height: int,
+    ) -> tuple[object, DisplayViewport]:
+        camera_height, camera_width = camera.shape[:2]
+        target_width = max(1, int(target_width))
+        target_height = max(1, int(target_height))
+        scale = min(target_width / float(camera_width), target_height / float(camera_height))
+        viewport_width = max(1, int(round(camera_width * scale)))
+        viewport_height = max(1, int(round(camera_height * scale)))
+        interpolation = self.cv2.INTER_AREA if scale < 1.0 else self.cv2.INTER_LINEAR
+        resized = self.cv2.resize(camera, (viewport_width, viewport_height), interpolation=interpolation)
+        canvas = self.np.full(
+            (target_height, target_width, 3),
+            DISPLAY_BACKGROUND_COLOR,
+            dtype=camera.dtype,
+        )
+        x = (target_width - viewport_width) // 2
+        y = (target_height - viewport_height) // 2
+        canvas[y : y + viewport_height, x : x + viewport_width] = resized
+        return canvas, (x, y, viewport_width, viewport_height)
+
+    def _detect_fullscreen_canvas_size(self) -> tuple[int, int] | None:
+        try:
+            result = subprocess.run(
+                ["osascript", "-e", 'tell application "Finder" to get bounds of window of desktop'],
+                check=True,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                timeout=1.0,
+            )
+        except (FileNotFoundError, subprocess.CalledProcessError, subprocess.TimeoutExpired):
+            return None
+        try:
+            left, top, right, bottom = [int(value.strip()) for value in result.stdout.split(",")]
+        except ValueError:
+            return None
+        width = right - left
+        height = bottom - top
+        if width <= 0 or height <= 0:
+            return None
+        return (width, height)
+
     def _draw_view_controls(self, display) -> None:
         cv2 = self.cv2
         _height, width = display.shape[:2]
@@ -1732,13 +1861,6 @@ class TagViewer:
             1,
             cv2.LINE_AA,
         )
-
-    def _resize_for_window(self, frame):
-        if self.window_width <= 0 or frame.shape[1] <= self.window_width:
-            return frame
-        scale = self.window_width / float(frame.shape[1])
-        height = max(1, int(frame.shape[0] * scale))
-        return self.cv2.resize(frame, (self.window_width, height), interpolation=self.cv2.INTER_AREA)
 
     def _draw_hud(self, frame, lines: list[str]) -> None:
         cv2 = self.cv2
