@@ -1,0 +1,143 @@
+{
+  "calibration": {
+    "angular_tolerance_rad": 0.5309291584566751,
+    "calibration_node_tag_id": 28,
+    "connection_radius": 217.73635752645657,
+    "dictionary_name": "DICT_4X4_100",
+    "edge_pairing_tolerance": 60.58531266773595,
+    "endpoint_acceptance_radius": 300.0,
+    "full_edge_tag_distance": 504.87760556446625,
+    "measured_position_sigma": 2.8037276773768327,
+    "node_radius": 183.49803701573774,
+    "node_tag_local_offset": [
+      -47.49278671860025,
+      1.3900194768392153
+    ],
+    "node_tag_reference_angle_rad": 1.6235604290253527,
+    "radial_tolerance": 82.26364247354343,
+    "registration_slot_zero_angle_rad": 0.052764102230456196,
+    "slot_count": 10,
+    "slot_zero_angle_rad": 4.71238898038469,
+    "source_height": 3472,
+    "source_width": 4624
+  },
+  "edges": [
+    {
+      "direction": "a_to_b",
+      "label": "stops at",
+      "tag_id_a": 10,
+      "tag_id_b": 11
+    },
+    {
+      "direction": "a_to_b",
+      "label": "travels on",
+      "tag_id_a": 13,
+      "tag_id_b": 15
+    },
+    {
+      "direction": "b_to_a",
+      "label": "valid in",
+      "tag_id_a": 14,
+      "tag_id_b": 16
+    },
+    {
+      "direction": "a_to_b",
+      "label": "follows",
+      "tag_id_a": 21,
+      "tag_id_b": 62
+    },
+    {
+      "direction": "a_to_b",
+      "label": "located in",
+      "tag_id_a": 22,
+      "tag_id_b": 56
+    },
+    {
+      "direction": "b_to_a",
+      "label": "manages",
+      "tag_id_a": 23,
+      "tag_id_b": 44
+    },
+    {
+      "direction": "a_to_b",
+      "label": "boards",
+      "tag_id_a": 30,
+      "tag_id_b": 63
+    },
+    {
+      "direction": "a_to_b",
+      "label": "maintains",
+      "tag_id_a": 31,
+      "tag_id_b": 61
+    },
+    {
+      "direction": "b_to_a",
+      "label": "assigned to",
+      "tag_id_a": 32,
+      "tag_id_b": 54
+    },
+    {
+      "direction": "a_to_b",
+      "label": "buys",
+      "tag_id_a": 33,
+      "tag_id_b": 46
+    },
+    {
+      "direction": "a_to_b",
+      "label": "sells",
+      "tag_id_a": 34,
+      "tag_id_b": 55
+    }
+  ],
+  "nodes": [
+    {
+      "label": "Line",
+      "reference_slot_zero_angle_rad": 0.052764102230456196,
+      "reference_tag_angle_rad": 1.6235604290253527,
+      "tag_id": 8
+    },
+    {
+      "label": "Passenger",
+      "reference_slot_zero_angle_rad": 0.052764102230456196,
+      "reference_tag_angle_rad": 4.765153082615146,
+      "tag_id": 9
+    },
+    {
+      "label": "Vehicle",
+      "reference_slot_zero_angle_rad": 0.052764102230456196,
+      "reference_tag_angle_rad": 1.6235604290253527,
+      "tag_id": 12
+    },
+    {
+      "label": "Ticket",
+      "reference_slot_zero_angle_rad": 0.052764102230456196,
+      "reference_tag_angle_rad": 4.765153082615146,
+      "tag_id": 18
+    },
+    {
+      "label": "Schedule",
+      "reference_slot_zero_angle_rad": 0.052764102230456196,
+      "reference_tag_angle_rad": 1.6235604290253527,
+      "tag_id": 28
+    },
+    {
+      "label": "Zone",
+      "reference_slot_zero_angle_rad": 0.052764102230456196,
+      "reference_tag_angle_rad": 1.6235604290253527,
+      "tag_id": 36
+    },
+    {
+      "label": "Station",
+      "reference_slot_zero_angle_rad": 0.052764102230456196,
+      "reference_tag_angle_rad": 4.765153082615146,
+      "tag_id": 39
+    },
+    {
+      "label": "Operator",
+      "reference_slot_zero_angle_rad": 0.052764102230456196,
+      "reference_tag_angle_rad": 1.6235604290253527,
+      "tag_id": 40
+    }
+  ],
+  "schema_version": 2
+}

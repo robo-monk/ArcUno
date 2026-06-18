@@ -7,8 +7,7 @@ __pycache__/
 # Captured frames from the receiver (--save)
 captures/
 
-# User-specific calibration / graph state generated at runtime
-arcuno_profile.json
+# User-specific receiver display settings
 .arcuno_receiver_settings.json
 
 # Android build outputs

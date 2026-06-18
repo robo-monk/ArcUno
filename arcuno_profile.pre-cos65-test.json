@@ -1,0 +1,59 @@
+{
+  "calibration": {
+    "angular_tolerance_rad": 0.20943951023931956,
+    "calibration_node_tag_id": 28,
+    "connection_radius": 163.68360612939685,
+    "dictionary_name": "DICT_4X4_100",
+    "edge_pairing_tolerance": 45.41183670183448,
+    "endpoint_acceptance_radius": 179.68360612939685,
+    "full_edge_tag_distance": 378.4319725152874,
+    "measured_position_sigma": 1.8259598305269278,
+    "node_radius": 116.62641207922692,
+    "node_tag_local_offset": [
+      -36.03954332545677,
+      3.1429489544806235
+    ],
+    "node_tag_reference_angle_rad": 3.2464136720359424,
+    "radial_tolerance": 16.0,
+    "registration_slot_zero_angle_rad": 1.6756173452410459,
+    "slot_count": 10,
+    "slot_zero_angle_rad": 4.71238898038469,
+    "source_height": 3472,
+    "source_width": 4624
+  },
+  "edges": [
+    {
+      "direction": "a_to_b",
+      "label": "travels on",
+      "tag_id_a": 13,
+      "tag_id_b": 15
+    },
+    {
+      "direction": "a_to_b",
+      "label": "boards",
+      "tag_id_a": 30,
+      "tag_id_b": 63
+    }
+  ],
+  "nodes": [
+    {
+      "label": "Passenger",
+      "reference_slot_zero_angle_rad": 1.6756173452410459,
+      "reference_tag_angle_rad": 0.10482101844614933,
+      "tag_id": 9
+    },
+    {
+      "label": "Schedule",
+      "reference_slot_zero_angle_rad": 1.6756173452410459,
+      "reference_tag_angle_rad": 3.2464136720359424,
+      "tag_id": 28
+    },
+    {
+      "label": "Station",
+      "reference_slot_zero_angle_rad": 1.6756173452410459,
+      "reference_tag_angle_rad": 0.10482101844614933,
+      "tag_id": 39
+    }
+  ],
+  "schema_version": 2
+}

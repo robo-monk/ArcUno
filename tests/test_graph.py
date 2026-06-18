@@ -127,6 +127,27 @@ class ArcunoGraphTests(unittest.TestCase):
 
         self.assertEqual(guess_calibration_roles(detections).as_tuple(), (8, 9, 10, 11, 12))
 
+    def test_auto_calibration_flips_reversed_marker_id_order(self) -> None:
+        detections = {
+            50: tag(50, 0, 0),
+            40: tag(40, 100, 0),
+            30: tag(30, 140, 0),
+            20: tag(20, 200, 0),
+            10: tag(10, 300, 0),
+        }
+
+        self.assertEqual(guess_calibration_roles(detections).as_tuple(), (50, 40, 30, 20, 10))
+        result = calibrate_from_samples(
+            [detections],
+            roles=None,
+            source_width=1000,
+            source_height=1000,
+        )
+
+        self.assertEqual(result.roles.as_tuple(), (50, 40, 30, 20, 10))
+        self.assertAlmostEqual(result.node_center[0], 150.0)
+        self.assertAlmostEqual(result.calibration.node_radius, 10.0 / node_tag_axis_fraction(10))
+
     def test_node_center_and_slots_follow_tag_orientation(self) -> None:
         calibration = CalibrationProfile(
             node_tag_local_offset=(-20.0, 0.0),

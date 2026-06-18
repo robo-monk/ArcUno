@@ -202,7 +202,14 @@ def guess_calibration_roles(detections: Mapping[int, TagDetection]) -> Calibrati
         best_combo,
         key=lambda tag_id: dot(sub(detections[tag_id].center, axis_a), unit_axis),
     )
-    return CalibrationRoles(*sorted_ids)
+    roles = CalibrationRoles(*sorted_ids)
+    reversed_roles = reverse_calibration_roles(roles)
+    if (
+        calibration_node_tag_axis_distance(detections, roles) <= 0.0
+        and calibration_node_tag_axis_distance(detections, reversed_roles) > 0.0
+    ):
+        return reversed_roles
+    return roles
 
 
 def calibrate_from_samples(
@@ -229,11 +236,13 @@ def calibrate_from_samples(
 
     node_center = midpoint(b.center, d.center)
     left_axis_angle = angle_between(node_center, b.center)
-    left_axis = unit_from_angle(left_axis_angle)
     calibration_tag_angle = snap_calibration_tag_angle(left_axis_angle, c.angle_rad)
-    node_tag_axis_distance = dot(sub(c.center, node_center), left_axis)
+    node_tag_axis_distance = calibration_node_tag_axis_distance(averaged, roles)
     if node_tag_axis_distance <= 0.0:
-        raise ValueError("calibration tag C must sit between the node center and port 0")
+        raise ValueError(
+            "calibration tag C must sit between the node center and port 0; "
+            f"roles A B C D E were {roles.as_tuple()}"
+        )
     node_radius = node_tag_axis_distance / node_tag_axis_fraction(10)
     tag_offset = rotate(sub(node_center, c.center), -left_axis_angle)
     slot_zero_angle = normalize_angle(left_axis_angle - calibration_tag_angle)
@@ -284,6 +293,22 @@ def calibrate_from_samples(
         },
         left_axis_angle_rad=left_axis_angle,
     )
+
+
+def reverse_calibration_roles(roles: CalibrationRoles) -> CalibrationRoles:
+    return CalibrationRoles(*reversed(roles.as_tuple()))
+
+
+def calibration_node_tag_axis_distance(
+    detections: Mapping[int, TagDetection],
+    roles: CalibrationRoles,
+) -> float:
+    b = detections[roles.tag_b]
+    c = detections[roles.tag_c]
+    d = detections[roles.tag_d]
+    node_center = midpoint(b.center, d.center)
+    left_axis = normalize(sub(b.center, node_center))
+    return dot(sub(c.center, node_center), left_axis)
 
 
 def derive_node_instance(

@@ -48,6 +48,7 @@ MAGIC = b"ARC1"
 DEFAULT_PORT = 27183
 WINDOW_NAME = "Arcuno Camera Link"
 DEFAULT_SETTINGS_PATH = Path(".arcuno_receiver_settings.json")
+PREVIEW_VIDEO_OPACITY = 0.42
 
 
 def parse_args() -> argparse.Namespace:
@@ -309,7 +310,7 @@ class ArcunoController:
             return "nodes"
         if not self.profile.edges:
             return "edges"
-        return "debug"
+        return "preview"
 
     def observe_live(
         self,
@@ -358,6 +359,7 @@ class ArcunoController:
             ord("r"): "redo",
             ord("s"): "save",
             ord("e"): "export",
+            ord("M"): "mode",
         }
         action = mapping.get(key)
         if action is not None:
@@ -403,12 +405,12 @@ class ArcunoController:
                 self.phase = "edges"
             elif self.phase == "edges" and self.profile.calibration is not None:
                 self._clear_freeze()
-                self.phase = "debug"
+                self.phase = "preview"
             return
 
         if action == "back":
             self._clear_freeze()
-            if self.phase == "debug":
+            if self.phase in ("preview", "debug"):
                 self.phase = "edges"
             elif self.phase == "edges":
                 self.phase = "nodes"
@@ -431,6 +433,10 @@ class ArcunoController:
                 self._export_semantic_triples()
             return
 
+        if action == "mode":
+            self._toggle_live_mode()
+            return
+
     def draw(
         self,
         cv2,
@@ -445,8 +451,21 @@ class ArcunoController:
         if self.phase == "debug":
             gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
             cv2.cvtColor(gray, cv2.COLOR_GRAY2BGR, dst=frame)
+        elif self.phase == "preview":
+            gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
+            cv2.cvtColor(gray, cv2.COLOR_GRAY2BGR, dst=frame)
+            cv2.addWeighted(
+                frame,
+                PREVIEW_VIDEO_OPACITY,
+                np.zeros_like(frame),
+                1.0 - PREVIEW_VIDEO_OPACITY,
+                0.0,
+                dst=frame,
+            )
         self._draw_detected_tags(cv2, np, frame, detections, source_size)
         self._draw_phase_geometry(cv2, frame, detections, source_size)
+        if self.phase == "preview":
+            return []
         ids = sorted(detections)
         hud_lines = [
             f"phase: {self._phase_title()}",
@@ -500,13 +519,15 @@ class ArcunoController:
         if self.phase == "calibration_collecting":
             return [("redo", "Cancel r")]
         if self.phase == "calibration_review":
+            if self.calibration_review is None:
+                return [("next", "Manual n"), ("redo", "Redo r"), ("save", "Save s")]
             return [("confirm", "Confirm y"), ("next", "Manual n"), ("redo", "Redo r"), ("save", "Save s")]
         if self.phase == "nodes":
             return [("capture", "Capture c"), ("next", "Next n"), ("back", "Back b"), ("redo", "Redo r"), ("save", "Save s")]
         if self.phase == "edges":
-            return [("capture", "Capture c"), ("next", "Debug n"), ("back", "Back b"), ("redo", "Redo r"), ("save", "Save s")]
+            return [("capture", "Capture c"), ("next", "Preview n"), ("back", "Back b"), ("redo", "Redo r"), ("save", "Save s")]
         if self.phase == "debug":
-            return [("export", "Export e"), ("back", "Back b"), ("save", "Save s")]
+            return [("mode", "Preview M"), ("export", "Export e"), ("back", "Back b"), ("save", "Save s")]
         return []
 
     def _start_calibration_capture(self) -> None:
@@ -532,7 +553,9 @@ class ArcunoController:
             )
         except Exception as exc:
             print(f"Calibration guess failed: {exc}")
-            self.phase = "calibration"
+            self._freeze_current()
+            print("Press n to enter calibration tag ids manually, or r to retry.")
+            self.phase = "calibration_review"
             return
         self._freeze_current()
         roles = self.calibration_review.roles.as_tuple()
@@ -642,7 +665,7 @@ class ArcunoController:
                 )
             )
         self._save_profile()
-        print("Edge registration updated. Press n for debug view or c to capture more edges.")
+        print("Edge registration updated. Press n for preview or c to capture more edges.")
 
     def _prompt_manual_edge_pairs(self, default_pairs: list[EdgePairCandidate]) -> list[EdgePairCandidate]:
         default_text = ",".join(f"{pair.tag_id_a}-{pair.tag_id_b}" for pair in default_pairs)
@@ -729,11 +752,22 @@ class ArcunoController:
             self.profile.nodes = []
         elif self.phase == "edges":
             self.profile.edges = []
-        elif self.phase == "debug":
+        elif self.phase in ("preview", "debug"):
             self.phase = "edges"
             self.current_debug_triples = ()
         self._save_profile()
         print(f"Redo current phase: {self._phase_title()}")
+
+    def _toggle_live_mode(self) -> None:
+        if self.phase == "preview":
+            self.phase = "debug"
+            print("Live mode: debug")
+        elif self.phase == "debug":
+            self.phase = "preview"
+            print("Live mode: preview")
+
+    def shows_operator_overlay(self) -> bool:
+        return self.phase != "preview"
 
     def _freeze_current(self) -> None:
         if self.last_live_frame is None:
@@ -760,6 +794,8 @@ class ArcunoController:
         detections: dict[int, TagDetection],
         source_size: tuple[int, int],
     ) -> None:
+        if self.phase == "preview":
+            return
         for detection in detections.values():
             center = self._frame_point(frame, source_size, detection.center)
             if self.phase != "debug":
@@ -819,12 +855,13 @@ class ArcunoController:
                 )
                 self._draw_node(cv2, frame, source_size, candidate)
 
-        for tag_id in graph.unknown_tag_ids:
-            detection = detections.get(tag_id)
-            if detection is None:
-                continue
-            position = self._frame_point(frame, source_size, detection.center)
-            self._draw_text(cv2, frame, "unknown tag", (position[0] + 10, position[1] + 32), (80, 80, 255))
+        if self.phase != "preview":
+            for tag_id in graph.unknown_tag_ids:
+                detection = detections.get(tag_id)
+                if detection is None:
+                    continue
+                position = self._frame_point(frame, source_size, detection.center)
+                self._draw_text(cv2, frame, "unknown tag", (position[0] + 10, position[1] + 32), (80, 80, 255))
 
         if self.phase == "edges":
             self._draw_edge_pair_preview(cv2, frame, source_size, detections)
@@ -1026,6 +1063,20 @@ class ArcunoController:
 
     def _draw_node(self, cv2, frame, source_size: tuple[int, int], node) -> None:
         center = self._frame_point(frame, source_size, node.center)
+        if self.phase == "preview":
+            color = (80, 210, 130)
+            self._draw_radius_circle(cv2, frame, source_size, node.center, self.profile.calibration.node_radius, color, 1)
+            self._draw_text(
+                cv2,
+                frame,
+                node.label,
+                (center[0] + 10, center[1] - 10),
+                color,
+                scale=0.52,
+                thickness=1,
+            )
+            return
+
         if self.phase in ("debug", "nodes"):
             if self.phase == "debug":
                 self._draw_radius_circle(cv2, frame, source_size, node.center, connection_acceptance_radius(self.profile.calibration), (0, 180, 255), 1)
@@ -1070,16 +1121,22 @@ class ArcunoController:
             self._draw_text(cv2, frame, f"suggest {pair.tag_id_a}-{pair.tag_id_b}", midpoint, (255, 255, 0))
 
     def _draw_edge_state(self, cv2, frame, source_size: tuple[int, int], edge_state, node_by_id) -> None:
+        preview_mode = self.phase == "preview"
         if edge_state.anchor_a is None or edge_state.anchor_b is None:
             anchor = edge_state.anchor_a or edge_state.anchor_b
-            if anchor is not None:
+            if anchor is not None and not preview_mode:
                 position = self._frame_point(frame, source_size, anchor)
                 self._draw_text(cv2, frame, f"{edge_state.edge.label}: partial edge", (position[0] + 10, position[1] + 10), (0, 160, 255))
             return
 
         point_a = self._frame_point(frame, source_size, edge_state.anchor_a)
         point_b = self._frame_point(frame, source_size, edge_state.anchor_b)
-        color = (0, 255, 255) if edge_state.status == "connected" else (0, 90, 255)
+        if preview_mode:
+            color = (80, 210, 210) if edge_state.status == "connected" else (70, 125, 190)
+            thickness = 2
+        else:
+            color = (0, 255, 255) if edge_state.status == "connected" else (0, 90, 255)
+            thickness = 4
         if edge_state.edge.direction == "a_to_b":
             source_node = self._connected_node_for_match(edge_state.match_a, node_by_id)
             target_node = self._connected_node_for_match(edge_state.match_b, node_by_id)
@@ -1089,7 +1146,7 @@ class ArcunoController:
                 point_a,
                 point_b,
                 color,
-                4,
+                thickness,
                 self._node_center_point(frame, source_size, source_node),
                 self._node_center_point(frame, source_size, target_node),
             )
@@ -1102,12 +1159,13 @@ class ArcunoController:
                 point_b,
                 point_a,
                 color,
-                4,
+                thickness,
                 self._node_center_point(frame, source_size, source_node),
                 self._node_center_point(frame, source_size, target_node),
             )
-        cv2.circle(frame, point_a, 8, self._match_color(edge_state.match_a, color), 3, cv2.LINE_AA)
-        cv2.circle(frame, point_b, 8, self._match_color(edge_state.match_b, color), 3, cv2.LINE_AA)
+        if not preview_mode:
+            cv2.circle(frame, point_a, 8, self._match_color(edge_state.match_a, color), 3, cv2.LINE_AA)
+            cv2.circle(frame, point_b, 8, self._match_color(edge_state.match_b, color), 3, cv2.LINE_AA)
         if self.phase == "debug" and edge_state.status != "connected":
             self._draw_endpoint_debug(
                 cv2,
@@ -1127,13 +1185,16 @@ class ArcunoController:
                 edge_state.match_b,
                 (16, 24),
             )
-        self._draw_label_box(
-            cv2,
-            frame,
-            edge_state.edge.label,
-            label_position,
-            color,
-        )
+        if preview_mode:
+            self._draw_text(cv2, frame, edge_state.edge.label, (label_position[0] + 8, label_position[1] - 8), color, scale=0.52, thickness=1)
+        else:
+            self._draw_label_box(
+                cv2,
+                frame,
+                edge_state.edge.label,
+                label_position,
+                color,
+            )
 
     def _draw_endpoint_debug(
         self,
@@ -1367,6 +1428,7 @@ class ArcunoController:
             "calibration_review": "0 calibration review",
             "nodes": "1 register nodes",
             "edges": "1 register edges",
+            "preview": "2 preview graph",
             "debug": "2 debug graph",
         }.get(self.phase, self.phase)
 
@@ -1381,9 +1443,11 @@ class ArcunoController:
         if self.phase == "nodes":
             return "place nodes in calibration orientation; press c; label in terminal"
         if self.phase == "edges":
-            return "place fully extended edges, press c; label/direction in terminal; n for debug"
+            return "place fully extended edges, press c; label/direction in terminal; n for preview"
+        if self.phase == "preview":
+            return "live preview; Shift+M opens debug mode"
         if self.phase == "debug":
-            return "live topology; e exports semantic triples to terminal"
+            return "debug topology; Shift+M returns to preview; e exports semantic triples"
         return ""
 
     def _source_size_warning(self, source_size: tuple[int, int]) -> str | None:
@@ -1497,9 +1561,13 @@ class TagViewer:
             fps,
             mbps,
         )
-        self._draw_hud(display, hud_lines)
+        if hud_lines:
+            self._draw_hud(display, hud_lines)
         self.arcuno.draw_controls(cv2, display)
-        self._draw_view_controls(display)
+        if self.arcuno.shows_operator_overlay():
+            self._draw_view_controls(display)
+        else:
+            self.rotation_button_rect = None
         cv2.imshow(WINDOW_NAME, display)
         key = cv2.waitKey(1) & 0xFF
         if not self._handle_display_key(key):

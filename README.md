@@ -17,7 +17,7 @@ as JSON for downstream use.
   reverse` TCP (protocol details in [`android/README.md`](android/README.md)).
 - **`receiver.py`** — host script. Decodes frames, runs ArUco detection
   (`DICT_4X4_100`), drives calibration / node registration / edge registration /
-  live debug phases.
+  live preview and debug phases.
 - **`arcuno/`** — pure-Python library: calibration geometry, node-tag inference,
   edge pairing, graph resolution, profile JSON.
 - **`cad/`** — STEP / 3MF exports of the node, edge, and marker tiles, plus a
@@ -51,7 +51,13 @@ uv sync
 
 The OpenCV window starts fullscreen by default. In the window: `c` capture, `y`
 confirm, `n` next / manual ids, `b` back, `r` redo phase, `s` save, `e` export
-triples, `Shift+R` rotate the view by 90 degrees, `q` / Esc quit.
+triples, `Shift+M` toggle preview/debug mode, `Shift+R` rotate the view by 90
+degrees, `q` / Esc quit.
+
+After edge registration, `n` enters preview mode. Preview desaturates and fades
+the camera feed, then shows only the live graph overlay: subtle node outlines,
+node labels, and edges. Debug mode restores the HUD, diagnostic overlays, and
+terminal graph diagnostics.
 
 ## Useful flags
 
